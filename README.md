@@ -1,57 +1,140 @@
-# gpuq: a queue every CUDA Python program goes through
+<div align="center">
 
-One GPU (RTX 4070 SUPER, 12 GB) is shared by the desktop and several Claude
-Code sessions that each want to run PyTorch. Unmanaged, two training runs on
-the GPU at once mean time-slicing (both slow down), OOM crashes when VRAM runs
-out, and a card that sits at its power or thermal limit and throttles. `gpuq`
-admits GPU work only when it fits, and makes everyone *measure* their job
-first so the scheduler can pack jobs safely.
+<img src="data/icons/hicolor/scalable/apps/io.gpuq.Monitor.svg" width="112" alt="">
 
+# gpuq
+
+**A queue that every CUDA program on a shared Linux GPU goes through,<br>
+so jobs run side by side when they fit and wait their turn when they don't.**
+
+[![tests](https://github.com/Skytlz/gpu-queue/actions/workflows/tests.yml/badge.svg)](https://github.com/Skytlz/gpu-queue/actions/workflows/tests.yml)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white)
+![Linux + NVIDIA](https://img.shields.io/badge/linux-NVIDIA%20GPUs-76b900?logo=nvidia&logoColor=white)
+![GTK 4 + libadwaita](https://img.shields.io/badge/app-GTK%204%20%2B%20libadwaita-4a86cf?logo=gnome&logoColor=white)
+![No dependencies](https://img.shields.io/badge/dependencies-none-2ea44f)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+</div>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/monitor-dark.png">
+  <img alt="The GPU Queue app: live GPU utilization, VRAM, temperature and power charts, with VRAM split between queued jobs and everything else" src="docs/screenshots/monitor-light.png">
+</picture>
+
+Training runs, notebooks and AI coding agents that share one GPU get in each
+other's way. Two jobs that don't fit crash with out-of-memory errors, two that
+do fit slow each other down by time-slicing, and the card spends the afternoon
+at its power limit. **gpuq** puts every CUDA Python program through one queue
+that knows what each job needs, **measured rather than guessed**, and admits work
+only when it fits.
+
+## Highlights
+
+- **Nothing slips past.** A small `sitecustomize` hook catches the first CUDA
+  use of any Python program (PyTorch, CuPy, JAX, TensorFlow, Numba) that wasn't
+  started through gpuq, and queues it. CPU-only code is never touched.
+- **Measure, then run.** `gpuq profile` runs a short version of your job alone
+  on the GPU, reports peak VRAM, GPU saturation and the extrapolated runtime,
+  and prints the exact flags for `gpuq run`.
+- **Packs the card safely.** Admission by VRAM budget (with headroom kept for
+  the desktop), a saturation cap, job slots, priorities, EASY backfill and a
+  thermal hold, with an ETA for every waiting job.
+- **No daemon.** Every client runs the same deterministic scheduling pass inside
+  an SQLite transaction. There is nothing to keep alive; jobs whose owner died
+  are reaped, and a reused PID is never mistaken for its owner.
+- **See everything.** A GTK 4 / libadwaita app shows live GPU charts, every
+  process on the GPU (queued or not), the queue with ETAs, and a log of every
+  job with the VRAM and GPU time it really used.
+- **Made for AI agents.** A drop-in [`CLAUDE.md` policy](docs/claude-gpu-policy.md)
+  makes every Claude Code session measure its GPU jobs and queue them.
+- **Zero dependencies.** Standard-library Python, so the guard works inside
+  whatever interpreter or venv the CUDA program uses.
+
+## Quick start
+
+```bash
+git clone https://github.com/Skytlz/gpu-queue.git && cd gpu-queue
+./bin/gpuq install     # gpuq on PATH, the CUDA guard for shells and desktop apps, the app entry
+# open a new terminal, then
+gpuq doctor            # checks the guard, the queue database and GPU telemetry
+
+gpuq profile --extrapolate 20/5000 -- python train.py --max-steps 20   # measure a short run
+gpuq run --from-profile 1 -- python train.py                           # queue the real run
+gpuq status                                                            # running, waiting, ETAs
 ```
- Claude session A          Claude session B           you, in a terminal
- gpuq profile -- ...       gpuq run --vram 3G ...     python train.py   (no wrapper)
-        |                         |                         |
-        |                         |                 pyhook/sitecustomize.py
-        |                         |                 -> gpuq.guard: wraps torch.cuda._lazy_init
-        v                         v                         v
- +-------------------------------------------------------------------+
- |  ~/.local/state/gpuq/queue.db   (SQLite, WAL, BEGIN IMMEDIATE)     |
- |  jobs: waiting | running | done | failed | cancelled | lost       |
- |  every client runs the same deterministic scheduling pass:        |
- |  reap dead owners -> read NVML -> plan() -> mark admitted jobs     |
- +-------------------------------------------------------------------+
-                                  ^
-                     NVML via ctypes (memory, per-process VRAM,
-                     util, temperature, power, throttle reasons)
+
+Prefer a package? There are [`.deb`, `.rpm` and Arch builds](#packages).
+
+Programs started without gpuq still go through the queue. Without estimates
+they are queued as **exclusive** (the whole GPU), so measuring first gets a job
+on the GPU sooner. A script can also declare itself:
+`GPUQ_VRAM=2G GPUQ_UTIL=40 GPUQ_TIME=10m python script.py`.
+
+## The desktop app
+
+Run `gpuq gui`, or open **GPU Queue** from the app grid.
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/screenshots/queue-light.png" alt="Queue page: capacity meters, running jobs with progress, waiting jobs with ETAs"><br>
+<b>Queue</b>: capacity left, running jobs against their time estimates, waiting jobs in order with ETAs.</td>
+<td width="50%" valign="top"><img src="docs/screenshots/job-dark.png" alt="Job details: VRAM and GPU use over the run"><br>
+<b>Job details</b>: VRAM and GPU use over the whole run, against the estimates it was submitted with.</td>
+</tr>
+<tr>
+<td valign="top"><img src="docs/screenshots/programs-dark.png" alt="Programs on the GPU, split into queued jobs and programs outside the queue"><br>
+<b>Programs on the GPU</b>: queued jobs, and everything outside the queue (desktop, browser, other CUDA users).</td>
+<td valign="top"><img src="docs/screenshots/log-dark.png" alt="Job log table"><br>
+<b>Job Log</b>: every job's result, wait, runtime, peak VRAM and average GPU use, with exceeded estimates flagged.</td>
+</tr>
+</table>
+
+You can also queue a command from the app (profile it first, or run it with
+estimates or a stored profile), stop jobs, edit the shared policy, and get a
+notification when a job finishes. The window adapts down to phone width.
+
+<sub>Screenshots show a staged demo session: simulated GPU telemetry, with placeholder scripts as the queued jobs.</sub>
+
+## How it works
+
+```mermaid
+flowchart LR
+    R["gpuq run / gpuq profile<br/><i>you, scripts, AI agents</i>"]
+    G["any Python program<br/><i>first CUDA use is caught by the guard</i>"]
+    S["gpuq status, the app"]
+    N["NVML<br/><i>VRAM per process, utilization,<br/>temperature, power</i>"]
+    DB[("queue.db<br/>SQLite, WAL")]
+    N --> R & G & S
+    R & G & S -->|"one scheduling pass<br/>per transaction"| DB
 ```
 
 There is **no daemon**. Every participant (a waiting `gpuq run`, a guarded
-Python process, `gpuq status`) runs the same scheduling pass inside an
-exclusive SQLite transaction, so they all see one queue and there's no
-service to keep alive. Everything is stdlib-only Python ≥ 3.8, because the
-guard runs inside whatever interpreter or venv the CUDA program uses.
+Python process, `gpuq status`, the app) runs the same scheduling pass inside an
+exclusive SQLite transaction: reap jobs whose owner died, read the GPU through
+NVML, plan, and mark the jobs that may start. They all see one queue, and there
+is no service to keep alive.
 
-## Three layers of enforcement
+### Three layers of enforcement
 
 | Layer | What it catches | How |
 |---|---|---|
-| **Guard** (`pyhook/sitecustomize.py` → `gpuq/guard.py`) | *Every* Python process that has `pyhook` on `PYTHONPATH` (installed into `~/.bashrc` and `~/.config/environment.d`) | Wraps `torch.cuda._lazy_init`, the single choke point for first CUDA use from Python *and* C++ (`.cuda()`, `device="cuda"`). CPU-only torch is never blocked. Frameworks that grab the GPU eagerly (`cupy`, `jax`, `tensorflow`, `pycuda.autoinit`, `numba.cuda`) are gated at import. An unsubmitted process is queued, as **exclusive** unless it sets `GPUQ_VRAM`/`GPUQ_UTIL`/`GPUQ_TIME`, and blocks until admitted. |
-| **Wrapper** (`gpuq run`) | Jobs submitted with estimates | Queues with declared VRAM / util / runtime, runs the command when admitted, samples real usage, warns on overruns. The guard inside the child sees that an ancestor holds a slot and lets it through. |
-| **Policy** (`~/.claude/CLAUDE.md`) | Claude sessions | Every session must measure VRAM, GPU saturation and time to complete (`gpuq profile`) before submitting with `gpuq run`. The guard prints a reminder when a Claude session skips this. |
+| **Guard** (`pyhook/sitecustomize.py` → `gpuq/guard.py`) | *Every* Python process with `pyhook` on `PYTHONPATH` (installed into `~/.bashrc` and `~/.config/environment.d`) | Wraps `torch.cuda._lazy_init`, the single choke point for first CUDA use from Python *and* C++ (`.cuda()`, `device="cuda"`). Frameworks that grab the GPU eagerly (`cupy`, `jax`, `tensorflow`, `pycuda.autoinit`, `numba.cuda`) are gated at import. An unsubmitted process is queued (as **exclusive** unless it sets `GPUQ_VRAM`/`GPUQ_UTIL`/`GPUQ_TIME`) and blocks until admitted. |
+| **Wrapper** (`gpuq run`) | Jobs submitted with estimates | Queues with declared VRAM / saturation / runtime, runs the command when admitted, records its real usage, and warns on overruns. The guard inside the child sees that an ancestor holds a slot and lets it through. |
+| **Policy** ([`docs/claude-gpu-policy.md`](docs/claude-gpu-policy.md)) | Claude Code sessions | Copied into `~/.claude/CLAUDE.md`: every session measures VRAM, GPU saturation and time to complete with `gpuq profile` before submitting with `gpuq run`. The guard prints a reminder when a Claude session skips this. |
 
 Not covered: non-Python CUDA binaries (wrap them in `gpuq run`), and Python
 started with `-I`/`-E`/`-S` or with a scrubbed `PYTHONPATH`. `GPUQ_DISABLE=1`
 is an emergency escape hatch.
 
-## Admission policy (`gpuq/scheduler.py`)
+### Admission policy (`gpuq/scheduler.py`)
 
-Each job declares **VRAM** (peak MiB), **util** (% "GPU-Util", the share of
-time kernels run) and **time** (expected runtime). A waiting job *fits* if,
+Each job declares **VRAM** (peak MiB), **saturation** (% GPU-Util, the share
+of time kernels run) and **time** (expected runtime). A waiting job *fits* if,
 together with everything running:
 
 * **VRAM**: `Σ max(declared, measured) + new ≤ total − external − headroom`.
-  *External* is VRAM held by non-queued processes (desktop, browser), measured
-  live from NVML. A job that grows past its estimate is charged its real usage.
+  *External* is VRAM held by processes outside the queue (desktop, browser),
+  measured live. A job that grows past its estimate is charged its real usage.
 * **Saturation**: `Σ util + new ≤ util_cap` (100). Two 45 % jobs share the
   card; two 100 % jobs never time-slice each other.
 * **Count**: `running < max_running` (4).
@@ -60,90 +143,64 @@ together with everything running:
 * **Thermal**: at or above `max_temp_c` (83 °C) no *additional* job starts
   next to running ones.
 
-**Order**: priority, then FIFO. **Backfill** (EASY): if the head job does
-not fit, a later job may start now only if it fits now *and* its declared
-runtime ends before the head job's earliest possible start, computed from
-running jobs' declared runtimes. Good time estimates therefore cut queueing
-delay without starving big jobs. **Progress guarantee**: when nothing queued
-is running, the head job is always admitted, even if its estimate exceeds
-free VRAM, so the queue can't wedge. `gpuq status` replays the policy forward
-in time to show each waiting job's estimated start.
+**Order**: priority, then FIFO. **Backfill** (EASY): if the head job does not
+fit, a later job may start now only if it fits now *and* its declared runtime
+ends before the head job's earliest possible start. Good time estimates
+therefore cut queueing delay without starving big jobs. **Progress guarantee**:
+when no queued job is running, the head job is always admitted, even if its
+estimate exceeds free VRAM, so the queue can't wedge. `gpuq status` replays the
+policy forward in time to give each waiting job an estimated start.
 
-## Measuring a job (`gpuq profile`)
+### Measuring a job (`gpuq profile`)
 
-```
+```bash
 gpuq profile --extrapolate 20/5000 -- python train.py --max-steps 20
 ```
 
 Runs the command **exclusively** (a clean measurement that throttles nobody)
 and samples NVML every 0.2 s:
 
-* **Peak VRAM**: NVML memory of the whole process tree, CUDA context included,
+* **Peak VRAM**: memory of the whole process tree, CUDA context included,
   cross-checked against `torch.cuda.max_memory_reserved()` collected by the
   guard at exit.
-* **GPU saturation**: mean / p90 / max device GPU-Util while the job holds GPU
-  memory (startup excluded).
+* **GPU saturation**: mean / p90 / max GPU-Util while the job holds GPU memory
+  (startup excluded).
 * **Time**: wall clock, split into startup and GPU phase. `--extrapolate RUN/TOTAL`
   scales the GPU phase to the real run, e.g. 20 profiled steps of 5000.
-* Thermals: max temperature, power and any clock-throttle reasons.
+* **Thermals**: max temperature, power and any clock-throttle reasons.
 
 It prints the flags to use (`--vram` = peak × 1.1 + 256 MiB, `--util` = p90
 rounded up to 5 %, `--time` = estimate × 1.2 + 10 s) and stores them as profile
 `#N` for `gpuq run --from-profile N`. `--max-time` (default 5m) stops runaway
-profiles. A stopped run gives no total time, so profile a workload that
-finishes.
+profiles.
+
+### Usage history
+
+Every scheduling pass also records, at most every 2 s, each running job's VRAM
+and its own SM utilization (NVML per-process counters), plus whole-GPU
+utilization. `gpuq run` runs a pass every 2 s while its job is alive, so usage is
+recorded even when nothing else is polling. When a job ends, its peak VRAM and
+mean utilization are kept on the job (shown by `gpuq history` and the Job Log);
+samples are kept for 30 days.
 
 ## Commands
 
 ```
 gpuq status [--watch] [--json]        GPU, running and waiting jobs, ETAs
-gpuq profile [--extrapolate R/T] [--max-time 5m] [--json] -- CMD
+gpuq profile [--extrapolate R/T] [--max-time 5m] [--log FILE] [--json] -- CMD
 gpuq run --vram 3.5G --util 60 --time 25m [--name N] [--priority P] [--hard-limit] [--log FILE] -- CMD
 gpuq run --from-profile N -- CMD
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
-gpuq gui [--page monitor|queue|log|profiles|policy]   the desktop app (below)
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, ...
+gpuq gui [--page monitor|queue|log|profiles|policy]
 gpuq install / uninstall / doctor
 ```
 
-Without the wrapper, a Python program can declare itself:
-`GPUQ_VRAM=2G GPUQ_UTIL=40 GPUQ_TIME=10m python script.py`.
 `--hard-limit` turns `--vram` into a torch allocator cap
-(`set_per_process_memory_fraction`): an overrun then OOMs that job instead of
-its neighbours. `--log FILE` (on `run` and `profile`) sends the command's
-output to a file; the app links to it from the job.
-
-**Usage history.** Every scheduling pass also records, at most every 2 s, each
-running job's VRAM and its own SM utilization (NVML per-process counters), plus
-whole-GPU utilization, in `job_samples` (kept 30 days). `gpuq run` runs a pass
-every 2 s while its job is alive, so a job's usage is recorded even when
-nothing else is polling. When the job ends, its peak VRAM and mean
-utilization are summarized onto the job row (what `gpuq history` shows).
-
-## Desktop app (`gpuq gui`)
-
-A GTK 4 / libadwaita app (PyGObject; GTK >= 4.12, libadwaita >= 1.5), listed
-as **GPU Queue** in the app grid after `gpuq install`. It is a normal
-gpuq client: about once a second it runs a scheduling pass on a background thread.
-
-* **Monitor**: utilization, VRAM, temperature and power, now and over the last
-  1/5/15 minutes (VRAM stacked as queued jobs vs. everything else, with the
-  thermal-hold and power-limit lines); VRAM by owner; and **every process on the
-  GPU**, split into *Queued jobs* (owned by a gpuq job) and *Not queued* (GNOME
-  Shell, browsers, anything else), with each one's VRAM and SM use.
-* **Queue**: capacity left (VRAM / saturation / job slots), running jobs with
-  progress against their time estimate, waiting jobs in order with ETAs. Stop
-  or remove a job (with confirmation).
-* **Job Log**: every finished job with its result, wait, runtime, peak VRAM and
-  average GPU use; estimates that were exceeded are flagged. Open a job for its
-  VRAM and GPU-use charts over the run, every detail, and its output log.
-* **Profiles**: stored measurements, with a button that copies the `gpuq run` flags.
-* **Policy**: the shared scheduler settings, plus an installation health check.
-* **+** queues a command from the app (profile it first, or run it with
-  estimates or a stored profile); notifications when jobs finish.
-
-The window adapts down to 360 px (bottom view switcher).
+(`set_per_process_memory_fraction`), so an overrun OOMs that job instead of its
+neighbours. `--log FILE` sends the command's output to a file, which the app
+links from the job.
 
 ## Failure handling
 
@@ -156,34 +213,71 @@ The window adapts down to 360 px (bottom view switcher).
   running, signals are forwarded to the child and its exit code is propagated.
 * **Nested / child processes**: a process whose ancestor holds a slot (DataLoader
   workers, `gpuq run` inside a job, launchers) reuses it instead of deadlocking.
-* **Fail-open**: if the queue itself is broken (DB unreadable, ...), the guard
-  warns and lets the program run. The queue must never become the outage.
+* **Fail-open**: if the queue itself is broken (database unreadable, ...), the
+  guard warns and lets the program run. The queue must never become the outage.
+
+## Requirements
+
+* Linux with an NVIDIA GPU and driver. Telemetry comes from NVML
+  (`libnvidia-ml.so`, via ctypes), with `nvidia-smi` as a fallback.
+* Python 3.9 or newer. The core uses only the standard library.
+* For the app: PyGObject with GTK ≥ 4.12 and libadwaita ≥ 1.5.
+  Arch: `pacman -S python-gobject gtk4 libadwaita` ·
+  Debian/Ubuntu: `apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1` ·
+  Fedora: `dnf install python3-gobject gtk4 libadwaita`.
+  When `gpuq gui` runs inside a venv without PyGObject, it hands over to the
+  system Python.
 
 ## Install
 
+### Packages
+
+[Releases](https://github.com/Skytlz/gpu-queue/releases) carry a `.deb` (Debian 13, Ubuntu
+24.04 and newer) and an `.rpm` (Fedora), and [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)
+builds an Arch package. Each installs gpuq under `/usr/lib/gpuq` with `gpuq` on `PATH`
+and the app in the app grid:
+
+```bash
+sudo apt install ./gpuq_0.1.0~rc1-1_all.deb        # Debian / Ubuntu
+sudo dnf install ./gpuq-0.1.0~rc1-1.noarch.rpm     # Fedora
+makepkg -si                                        # Arch, in packaging/arch
+gpuq install                                       # then, as each user whose programs go through the queue
 ```
-./bin/gpuq install      # ~/.local/bin/gpuq, PYTHONPATH block in ~/.bashrc, ~/.config/environment.d/60-gpuq.conf,
-                        # and the GPU Queue app entry + icon in ~/.local/share
+
+A package never turns the guard on by itself: `gpuq install` adds it for the user who
+runs it, and `gpuq uninstall` removes it.
+
+### From a checkout
+
+```bash
+./bin/gpuq install     # ~/.local/bin/gpuq, a PYTHONPATH block in ~/.bashrc,
+                       # ~/.config/environment.d/60-gpuq.conf, and the GPU Queue app entry + icon
 gpuq install --no-shell --no-session   # only the command and the app entry
 gpuq doctor --python /path/to/venv/bin/python
-gpuq uninstall          # reverts all of it, keeps history
+gpuq uninstall         # reverts all of it, keeps the job history
 ```
 
 The `PYTHONPATH` block sits at the top of `~/.bashrc` because that file returns
-early for non-interactive shells. `environment.d` covers GUI-launched apps
-(VS Code, Jupyter) after the next login. The shim chains to any other
+early for non-interactive shells. `environment.d` covers apps started from the
+desktop (VS Code, Jupyter) after the next login. The hook chains to any other
 `sitecustomize` further down `sys.path`.
 
 ## Tests
 
-```
+```bash
 python3 -m unittest discover -s tests -v
 ```
 
 `test_scheduler.py` covers the pure policy: budgets, exclusivity, priority,
 backfill, thermal hold and ETA simulation. `test_integration.py` runs real
-processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`, covering
-serialization vs. sharing, the VRAM budget, the guard, slot reuse by children,
-cancellation, reaping after SIGKILL, profiling, usage sampling, schema
-migration, and the app's desktop entry. The system was also
-validated on the real GPU with torch 2.15 / CUDA 13.2.
+processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`: serialization
+vs. sharing, the VRAM budget, the guard, slot reuse by children, cancellation,
+reaping after SIGKILL, profiling, usage sampling, schema migration and the
+desktop entry. CI runs the suite on Python 3.9 and 3.13, and builds the `.deb`,
+`.rpm` and Arch package and test-installs each in a clean Debian, Ubuntu, Fedora
+and Arch container (`packaging/smoke-test.sh`). The system was also validated on a
+real GPU with PyTorch 2.15 / CUDA 13.2.
+
+## License
+
+[MIT](LICENSE)

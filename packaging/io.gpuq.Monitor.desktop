@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=GPU Queue
+GenericName=GPU Job Queue
+Comment=Monitor the GPU and manage the jobs queued for it
+Exec=gpuq gui
+TryExec=gpuq
+Icon=io.gpuq.Monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=gpu;cuda;pytorch;nvidia;queue;vram;monitor;
+StartupNotify=true
+StartupWMClass=io.gpuq.Monitor

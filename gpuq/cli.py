@@ -289,10 +289,19 @@ def _paths():
     )
 
 
+def system_install() -> bool:
+    """Installed by a distro package (/usr/lib/gpuq): gpuq is already on PATH and
+    the package ships the app entry, so per-user install only enables the guard."""
+    return REPO.startswith(("/usr/", "/opt/"))
+
+
 def cmd_install(a, _cmd) -> int:
     link, bashrc, envd = _paths()
-    os.makedirs(os.path.dirname(link), exist_ok=True)
-    if os.path.islink(link) or not os.path.exists(link):
+    system = system_install()
+    if system:
+        print("package  gpuq is installed system-wide (%s); enabling the guard for this user" % REPO)
+    elif os.path.islink(link) or not os.path.exists(link):
+        os.makedirs(os.path.dirname(link), exist_ok=True)
         if os.path.islink(link):
             os.unlink(link)
         os.symlink(BIN, link)
@@ -312,7 +321,7 @@ def cmd_install(a, _cmd) -> int:
             f.write("# gpuq: route every CUDA Python program through the GPU queue (%s)\n" % REPO)
             f.write("PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}\n" % PYHOOK)
         print("wrote    %s (applies to GUI-launched apps after the next login)" % envd)
-    if not a.no_desktop:
+    if not a.no_desktop and not system:
         install_desktop()
     config.ensure_home()
     if not os.path.exists(config.config_path()):

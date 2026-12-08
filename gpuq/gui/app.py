@@ -161,7 +161,7 @@ class MainWindow(Adw.ApplicationWindow):
         now_active = {j["id"]: j for j in st["running"] + st["waiting"]}
         ended = [jid for jid in self.active if jid not in now_active]
         self.active = now_active
-        if not ended or self.snapshots <= 1:
+        if not ended or self.snapshots <= 1 or self.opts.screenshot:  # no toasts in captures
             return
         by_id = {r["id"]: r for r in history}
         for jid in ended:
@@ -261,7 +261,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.new_job()
             GLib.timeout_add(800, self._take_screenshot)
             return False
-        save_png(self, self.opts.screenshot)
+        save_png(self, self.opts.screenshot, self.opts.shot_scale)
         print("screenshot saved: %s" % self.opts.screenshot, flush=True)
         if self.opts.quit:
             self.get_application().quit()
@@ -279,13 +279,15 @@ def PYHOOK_MISSING() -> bool:
         return True
 
 
-def save_png(widget: Gtk.Widget, path: str) -> None:
-    """Render a window's contents (dialogs included) to a PNG, for headless checks."""
+def save_png(widget: Gtk.Widget, path: str, scale: float = 1.0) -> None:
+    """Render a window's contents (dialogs included) to a PNG, for headless checks
+    and docs. ``scale`` renders at a higher pixel density (text and charts stay sharp)."""
     if isinstance(widget, Gtk.Window) and widget.get_first_child() is not None:
         widget = widget.get_first_child()  # a toplevel's own paintable renders nothing
     w, h = widget.get_width(), widget.get_height()
     paintable = Gtk.WidgetPaintable.new(widget)
     snap = Gtk.Snapshot.new()
+    snap.scale(scale, scale)
     bg = Gdk.RGBA()
     bg.parse("#222226" if Adw.StyleManager.get_default().get_dark() else "#fafafb")  # libadwaita window bg
     full = Graphene.Rect()
@@ -301,7 +303,7 @@ def save_png(widget: Gtk.Widget, path: str) -> None:
     else:
         renderer.realize(None)
     rect = Graphene.Rect()
-    rect.init(0, 0, w, h)
+    rect.init(0, 0, w * scale, h * scale)
     texture = renderer.render_texture(node, rect)
     texture.save_to_png(path)
     renderer.unrealize()
@@ -361,6 +363,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument("--light", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--screenshot", help=argparse.SUPPRESS)
     p.add_argument("--shot-after", type=int, default=3, help=argparse.SUPPRESS)
+    p.add_argument("--shot-scale", type=float, default=1.0, help=argparse.SUPPRESS)
     p.add_argument("--open-job", type=int, help=argparse.SUPPRESS)
     p.add_argument("--new-job", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--quit", action="store_true", help=argparse.SUPPRESS)

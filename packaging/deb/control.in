@@ -1,0 +1,19 @@
+Package: gpuq
+Version: @VERSION@
+Architecture: all
+Maintainer: Skytlz <Skytlz@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: python3 (>= 3.9)
+Recommends: python3-gi, gir1.2-gtk-4.0 (>= 4.12), gir1.2-adw-1 (>= 1.5)
+Section: utils
+Priority: optional
+Homepage: https://github.com/Skytlz/gpu-queue
+Description: queue that every CUDA program on a shared GPU goes through
+ gpuq admits every CUDA Python program on a shared NVIDIA GPU through one
+ queue that knows how much VRAM and compute each job needs, so jobs run side
+ by side when they fit and wait their turn when they don't.
+ .
+ It includes a guard that queues Python programs at their first CUDA use, a
+ profiler that measures a job's peak VRAM, GPU saturation and runtime, and a
+ GTK 4 / libadwaita app to watch the GPU and manage the queue. Run
+ "gpuq install" as each user whose programs should go through the queue.

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove|upgrade|deconfigure)
+        find /usr/lib/gpuq -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true ;;
+esac

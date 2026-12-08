@@ -1,0 +1,107 @@
+name: packages
+
+# Every push builds the .deb and .rpm and test-installs them (and the PKGBUILD) in clean
+# containers. Pushing a v* tag also publishes them as a GitHub release (a pre-release
+# for -rc / -alpha / -beta tags) with the annotated tag's message as the notes.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches gpuq.__version__
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' gpuq/__init__.py)
+          expected=$(echo "${GITHUB_REF_NAME#v}" | tr -d -)
+          [ "$version" = "$expected" ] || { echo "tag $GITHUB_REF_NAME != __version__ $version"; exit 1; }
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm lintian
+      - name: Build .deb and .rpm
+        run: packaging/build.sh all
+      - name: lintian (informational)
+        run: lintian --info dist/*.deb || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+
+  install:
+    needs: build
+    name: install on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:trixie
+            install: apt-get update && apt-get install -y ./dist/*.deb
+          - image: ubuntu:24.04
+            install: apt-get update && apt-get install -y ./dist/*.deb
+          - image: fedora:latest
+            install: dnf install -y --setopt=install_weak_deps=True shadow-utils util-linux ./dist/*.rpm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - run: ${{ matrix.install }}
+      - run: EXPECT_GUI=1 sh packaging/smoke-test.sh
+
+  arch:
+    name: PKGBUILD on archlinux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Prepare the container
+        # pacman 7's download sandbox can't start inside Docker; it's a throwaway container
+        run: |
+          sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed base-devel python git
+      - uses: actions/checkout@v4
+      - name: makepkg from this commit (the tag tarball's layout, checksum skipped)
+        run: |
+          useradd -m builder
+          mkdir /build
+          cp packaging/arch/PKGBUILD packaging/arch/gpuq.install /build/
+          eval "$(grep -E '^(pkgname|pkgver|_tag)=' packaging/arch/PKGBUILD)"
+          tar --exclude=./.git -czf "/build/$pkgname-$pkgver.tar.gz" --transform "s,^\.,gpu-queue-${_tag#v},S" .
+          sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" /build/PKGBUILD
+          chown -R builder /build
+          su builder -c 'cd /build && makepkg --noconfirm'
+      - run: pacman -U --noconfirm /build/*.pkg.tar.zst && pacman -S --noconfirm --needed python-gobject gtk4 libadwaita
+      - run: EXPECT_GUI=1 sh packaging/smoke-test.sh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [install, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+          git tag -l --format='%(contents:body)' "$tag" > notes.md
+          pre=""
+          case "$tag" in *-rc*|*-alpha*|*-beta*) pre="--prerelease" ;; esac
+          gh release create "$tag" dist/* --verify-tag $pre --title "gpuq ${tag#v}" --notes-file notes.md

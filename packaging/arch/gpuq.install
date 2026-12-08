@@ -1,0 +1,9 @@
+post_install() {
+  echo "==> Run 'gpuq install' as each user whose CUDA programs should go through the"
+  echo "    queue, then open a new shell (desktop apps: log in again). 'gpuq doctor' checks it."
+}
+
+post_remove() {
+  echo "==> Users who ran 'gpuq install' still have a gpuq block in ~/.bashrc and"
+  echo "    ~/.config/environment.d/60-gpuq.conf; remove them (or run 'gpuq uninstall' first)."
+}

@@ -186,7 +186,7 @@ class MonitorPage(Gtk.Box):
         row.warn.add_css_class("warning")
         row.add_prefix(row.warn)
         suffix = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
-        row.meter = Meter("share of GPU memory", width=90)
+        row.meter = Meter("share of GPU memory", width=70)
         row.vram = label("", ["numeric"], xalign=1.0)
         row.vram.set_width_chars(8)
         row.sm = label("", ["numeric", "dim-label"], xalign=1.0)
