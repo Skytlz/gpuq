@@ -207,6 +207,17 @@ class Guard(Base):
         holder.communicate()
 
 
+class Paths(Base):
+    def test_repo_path_resolves_through_pyhook_symlink(self):
+        # With pyhook on PYTHONPATH, sitecustomize imports gpuq via the pyhook/gpuq symlink
+        # before bin/gpuq runs; install/doctor must still use the real repo path.
+        r = subprocess.run([sys.executable, "-c", "import gpuq, gpuq.cli as c; print(gpuq.__file__); print(c.PYHOOK)"],
+                           env=self.env, capture_output=True, text=True, check=True)
+        imported_from, pyhook = r.stdout.split()
+        self.assertIn(os.path.join("pyhook", "gpuq"), imported_from)  # the scenario under test
+        self.assertEqual(pyhook, PYHOOK)
+
+
 class Profile(Base):
     def test_profile_reports_and_stores(self):
         p = self.spawn(GPUQ + ["profile", "--json", "--interval", "0.1", "--extrapolate", "1/10", "--",

@@ -15,7 +15,8 @@ from . import __version__, config
 from .client import Queue
 from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# realpath: with pyhook on PYTHONPATH this module is imported via the pyhook/gpuq symlink.
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 PYHOOK = os.path.join(REPO, "pyhook")
 BIN = os.path.join(REPO, "bin", "gpuq")
 MARK_BEGIN, MARK_END = "# >>> gpuq guard >>>", "# <<< gpuq guard <<<"
