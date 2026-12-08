@@ -1,0 +1,487 @@
+"""``gpuq run`` and ``gpuq profile``: launch a command inside a queue slot."""
+
+from __future__ import annotations
+
+import ctypes
+import glob
+import json
+import math
+import os
+import shlex
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Set
+
+from . import procs
+from .client import Queue, log
+from .nvml import Probe
+from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
+
+
+# ----------------------------------------------------------------- helpers
+
+
+def _pdeathsig() -> None:
+    """In the child: die with SIGTERM if the gpuq wrapper dies (no orphaned GPU users)."""
+    try:
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _tty_foreground() -> bool:
+    try:
+        return os.isatty(0) and os.tcgetpgrp(0) == os.getpgrp()
+    except OSError:
+        return False
+
+
+def default_name(cmd: List[str]) -> str:
+    for a in cmd:
+        if a.endswith(".py") or a.endswith(".sh"):
+            return os.path.basename(a)
+    if len(cmd) >= 3 and cmd[1] == "-m":
+        return cmd[2]
+    return os.path.basename(cmd[0]) if cmd else "job"
+
+
+@dataclass
+class Estimate:
+    vram_mb: Optional[int] = None
+    util: Optional[int] = None
+    time_s: Optional[float] = None
+    exclusive: bool = False
+    source: str = "flags"
+
+    def describe(self) -> str:
+        if self.exclusive:
+            return "EXCLUSIVE (whole GPU), time %s" % fmt_dur(self.time_s)
+        return "vram %s, util %d%%, time %s" % (fmt_mb(self.vram_mb), self.util or 100, fmt_dur(self.time_s))
+
+
+class _Sampler(threading.Thread):
+    """Samples NVML for a job's process tree: peak VRAM, device util, thermals."""
+
+    def __init__(self, probe: Probe, roots: Callable[[], Set[int]], interval: float):
+        super().__init__(daemon=True)
+        self.probe, self.roots, self.interval = probe, roots, interval
+        self._halt = threading.Event()
+        self.peak_mb = 0
+        self.util: List[int] = []
+        self.first_gpu_ts: Optional[float] = None
+        self.max_temp: Optional[int] = None
+        self.max_power: Optional[float] = None
+        self.power_limit: Optional[float] = None
+        self.throttle: Set[str] = set()
+
+    def run(self) -> None:
+        while not self._halt.is_set():
+            try:
+                self.sample()
+            except Exception:
+                pass
+            self._halt.wait(self.interval)
+
+    def sample(self) -> None:
+        snap = self.probe.snapshot()
+        roots = self.roots()
+        mb = sum(m for p, m in snap.procs.items() if procs.belongs_to(p, roots))
+        if mb > 0:
+            if self.first_gpu_ts is None:
+                self.first_gpu_ts = snap.ts
+            self.peak_mb = max(self.peak_mb, mb)
+            if snap.util is not None:
+                self.util.append(min(100, snap.util))
+            if snap.temp_c is not None:
+                self.max_temp = max(self.max_temp or 0, snap.temp_c)
+            if snap.power_w is not None:
+                self.max_power = max(self.max_power or 0.0, snap.power_w)
+            self.power_limit = snap.power_limit_w
+            self.throttle.update(snap.throttle)
+
+    def stop(self) -> None:
+        self._halt.set()
+        self.join(timeout=5)
+
+    def mean_util(self) -> Optional[float]:
+        return sum(self.util) / len(self.util) if self.util else None
+
+
+def _percentile(xs: List[int], q: float) -> Optional[float]:
+    if not xs:
+        return None
+    s = sorted(xs)
+    k = (len(s) - 1) * q
+    lo, hi = int(math.floor(k)), int(math.ceil(k))
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+class _Interrupted(Exception):
+    def __init__(self, sig: int):
+        super().__init__(sig)
+        self.sig = sig
+
+
+def _wait_for_slot(q: Queue, jid: int, timeout: Optional[float]) -> str:
+    """Block until admitted; SIGINT/SIGTERM/SIGHUP while waiting cancel the job."""
+
+    def raise_interrupt(sig, _frame):
+        raise _Interrupted(sig)
+
+    old = {s: signal.signal(s, raise_interrupt) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    t0 = time.time()
+    try:
+        def on_wait(pos, nrun, waited):
+            log("job %d waiting: position %d in queue, %d running, waited %s  (see `gpuq status`)"
+                % (jid, pos, nrun, fmt_dur(waited)))
+
+        state = q.wait_admitted(jid, on_wait=on_wait, timeout=timeout)
+    except _Interrupted as e:
+        q.cancel(jid, reason="interrupted while waiting")
+        log("job %d cancelled while waiting" % jid)
+        return "signal:%d" % e.sig
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    if state == "running" and time.time() - t0 > 2:
+        log("job %d admitted after %s" % (jid, fmt_dur(time.time() - t0)))
+    return state
+
+
+def _exit_status(rc: int) -> int:
+    return rc if rc >= 0 else 128 - rc
+
+
+# ---------------------------------------------------------------------- run
+
+
+def resolve_estimate(q: Queue, vram, util, time_s, exclusive: bool, from_profile: Optional[int]) -> Estimate:
+    est = Estimate(vram_mb=vram, util=util, time_s=time_s, exclusive=exclusive)
+    if from_profile is not None:
+        row = q.db.conn.execute("SELECT * FROM profiles WHERE id=?", (from_profile,)).fetchone()
+        if row is None:
+            raise SystemExit("gpuq: no profile #%d (see `gpuq profiles`)" % from_profile)
+        est.vram_mb = est.vram_mb if est.vram_mb is not None else row["rec_vram_mb"]
+        est.util = est.util if est.util is not None else row["rec_util"]
+        est.time_s = est.time_s if est.time_s is not None else row["rec_time_s"]
+        est.source = "profile #%d" % from_profile
+    if est.vram_mb is None and not est.exclusive:
+        est.exclusive = True
+        est.source = "default (no --vram)"
+    if est.util is None:
+        est.util = 100
+    return est
+
+
+def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int, hard_limit: bool,
+            wait_timeout: Optional[float], note: Optional[str] = None) -> int:
+    q = Queue()
+    holder = q.holder_for(os.getpid())
+    if holder is not None:
+        log("already inside job %d; running directly within its slot" % holder["id"])
+        return _exit_status(subprocess.call(cmd))
+
+    name = name or default_name(cmd)
+    jid = q.submit(
+        name=name, cmd=shlex.join(cmd) if hasattr(shlex, "join") else " ".join(cmd), source="run",
+        vram_mb=None if est.exclusive else est.vram_mb, util=100 if est.exclusive else est.util,
+        time_s=est.time_s, exclusive=est.exclusive, priority=priority, note=note,
+    )
+    log("job %d (%s) queued: %s" % (jid, name, est.describe()))
+    if est.exclusive and est.source.startswith("default"):
+        log("no estimates given -> exclusive. Measure with `gpuq profile` and pass --vram/--util/--time "
+            "so jobs can share the GPU.")
+    elif est.time_s is None:
+        log("no --time given: other jobs cannot backfill around this one and ETAs are unknown.")
+
+    state = _wait_for_slot(q, jid, wait_timeout)
+    if state != "running":
+        log("job %d not started (%s)" % (jid, state))
+        return 130 if state.startswith("signal") else 3
+
+    env = os.environ.copy()
+    env["GPUQ_JOB_ID"] = str(jid)
+    if hard_limit and est.vram_mb and not est.exclusive:
+        env["GPUQ_HARD_LIMIT_MB"] = str(est.vram_mb)
+    t0 = time.time()
+    try:
+        proc = subprocess.Popen(cmd, env=env, preexec_fn=_pdeathsig)
+    except OSError as e:
+        log("could not start %r: %s" % (cmd[0], e))
+        q.finish(jid, exit_code=127)
+        return 127
+    q.set_child(jid, proc.pid)
+
+    def forward(sig, _frame):
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+    # Ctrl-C from a terminal already reaches the child (same process group).
+    signal.signal(signal.SIGINT, (lambda s, f: None) if _tty_foreground() else forward)
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGHUP, forward)
+
+    sampler = _Sampler(q.probe, lambda: {proc.pid}, interval=2.0)
+    sampler.start()
+    rc = proc.wait()
+    elapsed = time.time() - t0
+    sampler.stop()
+    try:
+        sampler.sample()
+    except Exception:
+        pass
+    q.finish(jid, exit_code=rc, peak_vram_mb=sampler.peak_mb or None, mean_util=sampler.mean_util())
+
+    msg = "job %d finished: exit %d after %s" % (jid, rc, fmt_dur(elapsed))
+    if est.time_s:
+        msg += " (est %s)" % fmt_dur(est.time_s)
+    if sampler.peak_mb:
+        msg += ", peak VRAM %s" % fmt_mb(sampler.peak_mb)
+        if est.vram_mb and not est.exclusive:
+            msg += " (est %s)" % fmt_mb(est.vram_mb)
+    log(msg)
+    if est.vram_mb and not est.exclusive and sampler.peak_mb > est.vram_mb * 1.1 + 128:
+        log("WARNING: job exceeded its VRAM estimate; re-profile and raise --vram next time.")
+    if est.time_s and elapsed > est.time_s * 1.25 + 30:
+        log("WARNING: job ran %.1fx longer than its --time estimate; update it next time." % (elapsed / est.time_s))
+    return _exit_status(rc)
+
+
+# ------------------------------------------------------------------ profile
+
+
+@dataclass
+class ProfileResult:
+    profile_id: int = 0
+    job_id: int = 0
+    cmd: str = ""
+    exit_code: Optional[int] = None
+    truncated: bool = False
+    interrupted: bool = False
+    duration_s: float = 0.0
+    startup_s: Optional[float] = None
+    gpu_phase_s: Optional[float] = None
+    peak_vram_mb: int = 0
+    torch_reserved_mb: Optional[int] = None
+    torch_alloc_mb: Optional[int] = None
+    util_mean: Optional[float] = None
+    util_p90: Optional[float] = None
+    util_max: Optional[float] = None
+    max_temp_c: Optional[int] = None
+    max_power_w: Optional[float] = None
+    power_limit_w: Optional[float] = None
+    throttle: List[str] = field(default_factory=list)
+    extrapolate: Optional[str] = None
+    est_total_s: Optional[float] = None
+    rec_vram_mb: Optional[int] = None
+    rec_util: Optional[int] = None
+    rec_time_s: Optional[float] = None
+    warnings: List[str] = field(default_factory=list)
+
+
+def _parse_extrapolate(spec: Optional[str]) -> Optional[float]:
+    if not spec:
+        return None
+    try:
+        run, total = spec.replace(":", "/").split("/")
+        factor = float(total) / float(run)
+    except (ValueError, ZeroDivisionError):
+        raise SystemExit("gpuq: --extrapolate expects RUN/TOTAL, e.g. 20/5000 (steps profiled / steps in the real run)")
+    if factor <= 0:
+        raise SystemExit("gpuq: --extrapolate factor must be positive")
+    return factor
+
+
+def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float], interval: float,
+                extrapolate: Optional[str], wait_timeout: Optional[float]) -> ProfileResult:
+    factor = _parse_extrapolate(extrapolate)
+    q = Queue()
+    holder = q.holder_for(os.getpid())
+    if holder is not None:
+        raise SystemExit("gpuq: cannot profile from inside job %d (the measurement would be polluted)" % holder["id"])
+
+    res = ProfileResult(cmd=shlex.join(cmd) if hasattr(shlex, "join") else " ".join(cmd), extrapolate=extrapolate)
+    jname = "profile:" + (name or default_name(cmd))
+    jid = q.submit(
+        name=jname, cmd=res.cmd, source="profile", vram_mb=None, util=100,
+        time_s=(max_time + 45) if max_time else None, exclusive=True,
+        note="exclusive profiling run",
+    )
+    res.job_id = jid
+    log("profile job %d queued (runs EXCLUSIVE for a clean measurement%s)"
+        % (jid, ", max %s" % fmt_dur(max_time) if max_time else ""))
+    state = _wait_for_slot(q, jid, wait_timeout)
+    if state != "running":
+        raise SystemExit("gpuq: profile job %d not started (%s)" % (jid, state))
+
+    outdir = tempfile.mkdtemp(prefix="gpuq-profile-")
+    env = os.environ.copy()
+    env.update(GPUQ_JOB_ID=str(jid), GPUQ_PROFILE_OUT=outdir)
+    t0 = time.time()
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True, preexec_fn=_pdeathsig)
+    q.set_child(jid, proc.pid)
+
+    def forward(sig, _frame):
+        res.interrupted = True
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, forward)
+
+    sampler = _Sampler(q.probe, lambda: {proc.pid}, interval=interval)
+    sampler.start()
+    stop_ts: Optional[float] = None
+    escalation = [(0, signal.SIGINT), (15, signal.SIGTERM), (30, signal.SIGKILL)]
+    while proc.poll() is None:
+        now = time.time()
+        if max_time and now - t0 > max_time:
+            if stop_ts is None:
+                stop_ts = now
+                res.truncated = True
+                log("profile reached --max-time %s; stopping the process" % fmt_dur(max_time))
+            while escalation and now - stop_ts >= escalation[0][0]:
+                _, sig = escalation.pop(0)
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+        time.sleep(0.1)
+    end = stop_ts or time.time()
+    sampler.stop()
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_DFL)
+
+    res.exit_code = proc.returncode
+    res.duration_s = end - t0
+    res.peak_vram_mb = sampler.peak_mb
+    if sampler.first_gpu_ts is not None:
+        res.startup_s = max(0.0, sampler.first_gpu_ts - t0)
+        res.gpu_phase_s = max(0.0, end - sampler.first_gpu_ts)
+    res.util_mean = sampler.mean_util()
+    res.util_p90 = _percentile(sampler.util, 0.9)
+    res.util_max = float(max(sampler.util)) if sampler.util else None
+    res.max_temp_c, res.max_power_w, res.power_limit_w = sampler.max_temp, sampler.max_power, sampler.power_limit
+    res.throttle = sorted(sampler.throttle)
+
+    tstats = []
+    for path in glob.glob(os.path.join(outdir, "torch-*.json")):
+        try:
+            with open(path) as f:
+                tstats.append(json.load(f))
+        except (OSError, ValueError):
+            pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(outdir)
+    except OSError:
+        pass
+    if tstats:
+        res.torch_reserved_mb = sum(int(t.get("max_reserved_mb", 0)) for t in tstats)
+        res.torch_alloc_mb = sum(int(t.get("max_alloc_mb", 0)) for t in tstats)
+
+    # ---- recommendations
+    peak = res.peak_vram_mb
+    if res.torch_reserved_mb:
+        # torch's allocator peak is exact; NVML sampling can miss short spikes. The CUDA
+        # context (~300-500M) is not counted by torch, so add it before comparing.
+        if not peak:
+            res.warnings.append("NVML per-process memory unavailable; VRAM derived from torch stats + 400M context")
+        peak = max(peak, res.torch_reserved_mb + 400)
+    if peak:
+        res.rec_vram_mb = int(ceil_to(peak * 1.10 + 256, 128))
+    else:
+        res.warnings.append("the process never allocated GPU memory (CPU-only, or failed before CUDA init)")
+    if res.util_p90 is not None:
+        res.rec_util = int(max(5, min(100, ceil_to(res.util_p90, 5))))
+    if len(sampler.util) < 5:
+        res.warnings.append("only %d utilization samples; profile a longer run for a reliable figure" % len(sampler.util))
+
+    if res.truncated or res.interrupted:
+        res.warnings.append(
+            "run was stopped before finishing: VRAM/util reflect only the first %s, and the total time is unknown"
+            " - profile a shortened workload (fewer steps) that completes, then use --extrapolate"
+            % fmt_dur(res.duration_s)
+        )
+    elif res.exit_code not in (0, None):
+        res.warnings.append("the command exited with status %s; figures may not represent a real run" % res.exit_code)
+    else:
+        if factor is not None and res.gpu_phase_s is not None:
+            res.est_total_s = (res.startup_s or 0.0) + res.gpu_phase_s * factor
+        elif factor is not None:
+            res.est_total_s = res.duration_s * factor
+        else:
+            res.est_total_s = res.duration_s
+        res.rec_time_s = float(ceil_to(res.est_total_s * 1.2 + 10, 30))
+
+    if res.throttle:
+        res.warnings.append("GPU clocks were limited during the run (%s)" % ", ".join(res.throttle))
+
+    with q.db.tx() as c:
+        cur = c.execute(
+            """INSERT INTO profiles (job_id, cmd, cwd, ts, exit_code, truncated, duration_s, startup_s,
+                   peak_vram_mb, torch_reserved_mb, torch_alloc_mb, util_mean, util_p90, util_max,
+                   max_temp_c, max_power_w, throttle, extrapolate, rec_vram_mb, rec_util, rec_time_s)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (jid, res.cmd, os.getcwd(), time.time(), res.exit_code, int(res.truncated or res.interrupted),
+             res.duration_s, res.startup_s, res.peak_vram_mb, res.torch_reserved_mb, res.torch_alloc_mb,
+             res.util_mean, res.util_p90, res.util_max, res.max_temp_c, res.max_power_w,
+             ",".join(res.throttle), extrapolate, res.rec_vram_mb, res.rec_util, res.rec_time_s),
+        )
+        res.profile_id = int(cur.lastrowid)
+    q.finish(jid, exit_code=res.exit_code if not res.truncated else 0,
+             peak_vram_mb=res.peak_vram_mb or None, mean_util=res.util_mean, torch_peak_mb=res.torch_reserved_mb)
+    return res
+
+
+def format_profile(res: ProfileResult) -> str:
+    L = []
+    L.append("gpuq profile #%d (job %d): %s" % (res.profile_id, res.job_id, res.cmd))
+    status = "exit %s" % res.exit_code
+    if res.truncated:
+        status = "STOPPED at --max-time"
+    elif res.interrupted:
+        status = "INTERRUPTED"
+    phase = ""
+    if res.startup_s is not None:
+        phase = "  (startup %s, GPU phase %s)" % (fmt_dur(res.startup_s), fmt_dur(res.gpu_phase_s))
+    L.append("  duration        %s%s   %s" % (fmt_dur(res.duration_s), phase, status))
+    L.append("  peak VRAM       %s  (NVML, whole process tree incl. CUDA context)" % fmt_mb(res.peak_vram_mb or None))
+    if res.torch_reserved_mb is not None:
+        L.append("                  torch max reserved %s / allocated %s"
+                 % (fmt_mb(res.torch_reserved_mb), fmt_mb(res.torch_alloc_mb)))
+    if res.util_mean is not None:
+        L.append("  GPU saturation  mean %.0f%%, p90 %.0f%%, max %.0f%%  (device GPU-Util while active)"
+                 % (res.util_mean, res.util_p90, res.util_max))
+    else:
+        L.append("  GPU saturation  -")
+    therm = []
+    if res.max_temp_c is not None:
+        therm.append("max %d°C" % res.max_temp_c)
+    if res.max_power_w is not None:
+        therm.append("max %.0f W / %.0f W" % (res.max_power_w, res.power_limit_w or 0))
+    if therm:
+        L.append("  thermals        %s%s" % (", ".join(therm), ("   throttle: " + ",".join(res.throttle)) if res.throttle else ""))
+    if res.est_total_s is not None:
+        how = "x%s (%s)" % (("%.4g" % (_parse_extrapolate(res.extrapolate) or 1)), res.extrapolate) if res.extrapolate else "as measured"
+        L.append("  time estimate   %s  [%s]" % (fmt_dur(res.est_total_s), how))
+    for w in res.warnings:
+        L.append("  ! %s" % w)
+    if res.rec_vram_mb and res.rec_util is not None:
+        flags = "--vram %s --util %d" % (flag_size(res.rec_vram_mb), res.rec_util)
+        flags += (" --time %s" % flag_dur(res.rec_time_s)) if res.rec_time_s else " --time <EXTRAPOLATE>"
+        L.append("")
+        L.append("recommended:  gpuq run %s -- <full command>" % flags)
+        L.append("         or:  gpuq run --from-profile %d -- <full command>" % res.profile_id)
+    return "\n".join(L)

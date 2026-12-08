@@ -1,0 +1,409 @@
+"""Command-line interface: ``gpuq <command> ...``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from typing import List, Optional, Tuple
+
+from . import __version__, config
+from .client import Queue
+from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PYHOOK = os.path.join(REPO, "pyhook")
+BIN = os.path.join(REPO, "bin", "gpuq")
+MARK_BEGIN, MARK_END = "# >>> gpuq guard >>>", "# <<< gpuq guard <<<"
+
+
+def _split_cmd(argv: List[str]) -> Tuple[List[str], List[str]]:
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], argv[i + 1 :]
+    return argv, []
+
+
+def _opt(fn, value):
+    try:
+        return fn(value) if value is not None else None
+    except ValueError as e:
+        raise SystemExit("gpuq: %s" % e)
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_run(a, cmd: List[str]) -> int:
+    from .runner import resolve_estimate, run_job
+
+    if not cmd:
+        raise SystemExit("gpuq run: missing command (usage: gpuq run [opts] -- python train.py ...)")
+    q = Queue()
+    est = resolve_estimate(
+        q, _opt(parse_size_mb, a.vram), _opt(parse_util, a.util), _opt(parse_duration_s, a.time),
+        a.exclusive, a.from_profile,
+    )
+    q.db.close()
+    return run_job(cmd, name=a.name, est=est, priority=a.priority, hard_limit=a.hard_limit,
+                   wait_timeout=_opt(parse_duration_s, a.wait_timeout))
+
+
+def cmd_profile(a, cmd: List[str]) -> int:
+    from .runner import format_profile, profile_job
+
+    if not cmd:
+        raise SystemExit("gpuq profile: missing command (usage: gpuq profile [opts] -- python train.py --max-steps 20)")
+    max_time = _opt(parse_duration_s, a.max_time)
+    res = profile_job(cmd, name=a.name, max_time=max_time or None, interval=a.interval,
+                      extrapolate=a.extrapolate, wait_timeout=_opt(parse_duration_s, a.wait_timeout))
+    if a.json:
+        print(json.dumps(res.__dict__, indent=2))
+    else:
+        print(format_profile(res))
+    return 0 if (res.exit_code == 0 or res.truncated) else 1
+
+
+def _bar(frac: float, width: int = 20) -> str:
+    frac = max(0.0, min(1.0, frac))
+    n = int(round(frac * width))
+    return "[" + "#" * n + "." * (width - n) + "]"
+
+
+def _render_status(st: dict) -> str:
+    g, pol, now = st["gpu"], st["policy"], st["now"]
+    L = []
+    used, total = g["used_mb"], g["total_mb"] or 1
+    line = "GPU %s  %s %s/%s" % (g["name"], _bar(used / total), fmt_mb(used), fmt_mb(g["total_mb"]))
+    line += "  (non-queue %s)" % fmt_mb(g["external_mb"])
+    if g["util"] is not None:
+        line += "  util %d%%" % g["util"]
+    if g["temp_c"] is not None:
+        line += "  %d°C" % g["temp_c"]
+    if g["power_w"] is not None:
+        line += "  %.0f/%.0fW" % (g["power_w"], g["power_limit_w"] or 0)
+    if g["throttle"]:
+        line += "  THROTTLE:" + ",".join(g["throttle"])
+    L.append(line)
+    if g.get("probe_error"):
+        L.append("  probe: %s (source=%s)" % (g["probe_error"], g["source"]))
+    L.append("policy: headroom %s, util cap %d%%, max %d jobs, no new co-runners >= %s°C, backfill %s"
+             % (fmt_mb(pol["headroom_mb"]), pol["util_cap"], pol["max_running"], pol["max_temp_c"],
+                "on" if pol["backfill"] else "off"))
+    L.append("")
+    L.append("RUNNING (%d)" % len(st["running"]))
+    if st["running"]:
+        L.append("  %-5s %-22s %-15s %-5s %-17s %-8s %s" % ("ID", "NAME", "VRAM est/now", "UTIL", "ELAPSED/EST", "PID", "SRC"))
+        for r in st["running"]:
+            vram = "EXCL" if r["exclusive"] else fmt_mb(r["vram_mb"])
+            el = now - (r["start_ts"] or now)
+            over = " OVER" if r["time_s"] and el > r["time_s"] else ""
+            L.append("  %-5d %-22.22s %-15s %-5s %-17s %-8s %s" % (
+                r["id"], r["name"] or "", "%s/%s" % (vram, fmt_mb(r["cur_vram_mb"])),
+                "%d%%" % r["util"], "%s/%s%s" % (fmt_dur(el), fmt_dur(r["time_s"]), over),
+                r["child_pid"] or r["pid"], r["source"] + ("*" if r["claude"] else "")))
+    L.append("")
+    L.append("WAITING (%d)" % len(st["waiting"]))
+    if st["waiting"]:
+        L.append("  %-5s %-22s %-7s %-5s %-8s %-4s %-9s %-10s %s" % ("ID", "NAME", "VRAM", "UTIL", "EST", "PRI", "WAITED", "EST.START", "SRC"))
+        for w in st["waiting"]:
+            es = w.get("est_start")
+            eta = "unknown" if es is None else ("now" if es - now < 5 else "~" + fmt_dur(es - now))
+            L.append("  %-5d %-22.22s %-7s %-5s %-8s %-4d %-9s %-10s %s" % (
+                w["id"], w["name"] or "", "EXCL" if w["exclusive"] else fmt_mb(w["vram_mb"]),
+                "%d%%" % w["util"], fmt_dur(w["time_s"]), w["priority"], fmt_dur(now - w["submit_ts"]),
+                eta, w["source"] + ("*" if w["claude"] else "")))
+    L.append("")
+    L.append("(* = submitted from a Claude Code session)")
+    return "\n".join(L)
+
+
+def cmd_status(a, _cmd) -> int:
+    q = Queue()
+    while True:
+        st = q.status()
+        if a.json:
+            print(json.dumps(st, indent=2, default=str))
+        else:
+            if a.watch:
+                sys.stdout.write("\033[H\033[2J")
+            print(_render_status(st))
+        if not a.watch:
+            return 0
+        time.sleep(a.watch)
+
+
+def cmd_history(a, _cmd) -> int:
+    q = Queue()
+    rows = q.db.conn.execute(
+        "SELECT * FROM jobs WHERE state NOT IN ('waiting','running') ORDER BY id DESC LIMIT ?", (a.n,)
+    ).fetchall()
+    if a.json:
+        print(json.dumps([dict(r) for r in rows], indent=2))
+        return 0
+    print("%-5s %-9s %-22s %-14s %-17s %-8s %-6s %s" % ("ID", "STATE", "NAME", "VRAM est/peak", "TIME real/est", "WAITED", "EXIT", "SRC"))
+    for r in rows:
+        real = (r["end_ts"] - r["start_ts"]) if r["end_ts"] and r["start_ts"] else None
+        waited = ((r["start_ts"] or r["end_ts"] or r["submit_ts"]) - r["submit_ts"])
+        vram = "EXCL" if r["exclusive"] else fmt_mb(r["vram_mb"])
+        print("%-5d %-9s %-22.22s %-14s %-17s %-8s %-6s %s" % (
+            r["id"], r["state"], r["name"] or "", "%s/%s" % (vram, fmt_mb(r["peak_vram_mb"] or r["torch_peak_mb"] or None)),
+            "%s/%s" % (fmt_dur(real), fmt_dur(r["time_s"])), fmt_dur(waited),
+            "-" if r["exit_code"] is None else r["exit_code"], r["source"] + ("*" if r["claude"] else "")))
+    return 0
+
+
+def cmd_profiles(a, _cmd) -> int:
+    q = Queue()
+    rows = q.db.conn.execute("SELECT * FROM profiles ORDER BY id DESC LIMIT ?", (a.n,)).fetchall()
+    if a.json:
+        print(json.dumps([dict(r) for r in rows], indent=2))
+        return 0
+    print("%-4s %-8s %-8s %-15s %-9s %-26s %s" % ("ID", "VRAM", "UTIL", "util mean/p90", "DURATION", "RECOMMENDED", "CMD"))
+    for r in rows:
+        rec = "--vram %s --util %s --time %s" % (fmt_mb(r["rec_vram_mb"]), r["rec_util"], fmt_dur(r["rec_time_s"]))
+        mean = "-" if r["util_mean"] is None else "%.0f/%.0f%%" % (r["util_mean"], r["util_p90"])
+        print("%-4d %-8s %-8s %-15s %-9s %-26s %s" % (
+            r["id"], fmt_mb(r["peak_vram_mb"] or None), "%s%%" % r["rec_util"] if r["rec_util"] is not None else "-",
+            mean, fmt_dur(r["duration_s"]) + ("*" if r["truncated"] else ""), rec, r["cmd"]))
+    return 0
+
+
+def cmd_cancel(a, _cmd) -> int:
+    q = Queue()
+    for jid in a.ids:
+        print("job %d: %s" % (jid, q.cancel(jid, reason="cancelled via gpuq cancel")))
+    return 0
+
+
+def cmd_config(a, _cmd) -> int:
+    cfg = config.load()
+    if a.assignments:
+        for kv in a.assignments:
+            if "=" not in kv:
+                raise SystemExit("gpuq config: expected KEY=VALUE, got %r" % kv)
+            k, v = kv.split("=", 1)
+            try:
+                cfg[k] = config.coerce(k, v)
+            except KeyError:
+                raise SystemExit("gpuq config: unknown key %r (known: %s)" % (k, ", ".join(config.DEFAULTS)))
+        config.save(cfg)
+    for k in config.DEFAULTS:
+        print("%-16s %s%s" % (k, json.dumps(cfg[k]), "" if cfg[k] == config.DEFAULTS[k] else "   (default %s)" % json.dumps(config.DEFAULTS[k])))
+    print("\nfile: %s" % config.config_path())
+    return 0
+
+
+# ----------------------------------------------------------- install/doctor
+
+
+def _bashrc_block() -> str:
+    return (
+        "%s\n"
+        "# Route every CUDA Python program through the gpuq GPU queue (see %s).\n"
+        'case ":${PYTHONPATH}:" in *":%s:"*) ;; *) export PYTHONPATH="%s${PYTHONPATH:+:$PYTHONPATH}" ;; esac\n'
+        "%s\n" % (MARK_BEGIN, os.path.join(REPO, "README.md"), PYHOOK, PYHOOK, MARK_END)
+    )
+
+
+def _strip_block(text: str) -> str:
+    if MARK_BEGIN not in text:
+        return text
+    pre, rest = text.split(MARK_BEGIN, 1)
+    post = rest.split(MARK_END, 1)[1] if MARK_END in rest else ""
+    return pre + post.lstrip("\n")
+
+
+def _paths():
+    home = os.path.expanduser("~")
+    return (
+        os.path.join(home, ".local", "bin", "gpuq"),
+        os.path.join(home, ".bashrc"),
+        os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "environment.d", "60-gpuq.conf"),
+    )
+
+
+def cmd_install(a, _cmd) -> int:
+    link, bashrc, envd = _paths()
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    if os.path.islink(link) or not os.path.exists(link):
+        if os.path.islink(link):
+            os.unlink(link)
+        os.symlink(BIN, link)
+        print("linked   %s -> %s" % (link, BIN))
+    else:
+        print("skipped  %s exists and is not a symlink" % link)
+    if not a.no_shell:
+        text = open(bashrc).read() if os.path.exists(bashrc) else ""
+        # Put the block first: ~/.bashrc returns early for non-interactive shells.
+        new = _bashrc_block() + "\n" + _strip_block(text)
+        with open(bashrc, "w") as f:
+            f.write(new)
+        print("updated  %s (PYTHONPATH block at the top)" % bashrc)
+    if not a.no_session:
+        os.makedirs(os.path.dirname(envd), exist_ok=True)
+        with open(envd, "w") as f:
+            f.write("# gpuq: route every CUDA Python program through the GPU queue (%s)\n" % REPO)
+            f.write("PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}\n" % PYHOOK)
+        print("wrote    %s (applies to GUI-launched apps after the next login)" % envd)
+    config.ensure_home()
+    if not os.path.exists(config.config_path()):
+        config.save(config.load())
+    print("\nOpen a new shell (or `export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}`), then run `gpuq doctor`." % PYHOOK)
+    return 0
+
+
+def cmd_uninstall(a, _cmd) -> int:
+    link, bashrc, envd = _paths()
+    if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(BIN):
+        os.unlink(link)
+        print("removed  %s" % link)
+    if os.path.exists(bashrc):
+        text = open(bashrc).read()
+        if MARK_BEGIN in text:
+            with open(bashrc, "w") as f:
+                f.write(_strip_block(text))
+            print("cleaned  %s" % bashrc)
+    if os.path.exists(envd):
+        os.unlink(envd)
+        print("removed  %s" % envd)
+    print("Queue state in %s was kept." % config.home())
+    return 0
+
+
+def cmd_doctor(a, _cmd) -> int:
+    ok = True
+
+    def check(cond: bool, good: str, bad: str) -> None:
+        nonlocal ok
+        print(("  ok    " + good) if cond else ("  FAIL  " + bad))
+        ok = ok and cond
+
+    from .nvml import get_probe
+
+    print("gpuq %s  (repo %s)" % (__version__, REPO))
+    snap = get_probe(int(config.load().get("device_index", 0))).snapshot()
+    check(snap.source in ("nvml", "nvidia-smi", "fake"), "GPU probe: %s via %s, %s total" % (snap.name, snap.source, fmt_mb(snap.total_mb)),
+          "GPU probe unavailable: %s" % get_probe().error)
+    try:
+        Queue().status()
+        check(True, "queue db: %s" % config.db_path(), "")
+    except Exception as e:
+        check(False, "", "queue db %s: %r" % (config.db_path(), e))
+    check(shutil.which("gpuq") is not None, "gpuq on PATH: %s" % shutil.which("gpuq"), "gpuq is not on PATH (run `gpuq install`)")
+    pp = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+    check(PYHOOK in pp, "PYTHONPATH contains %s" % PYHOOK, "PYTHONPATH lacks %s in this shell (open a new shell after `gpuq install`)" % PYHOOK)
+    probe_code = "import sys; import gpuq.guard as g; print(g._INSTALLED, sys.modules['sitecustomize'].__file__)"
+    pythons = [p for p in dict.fromkeys(a.python or ["python3", "python"]) if shutil.which(p) or os.path.exists(p)]
+    env = dict(os.environ)
+    if PYHOOK not in pp:
+        env["PYTHONPATH"] = os.pathsep.join([PYHOOK] + [p for p in pp if p])
+    for py in pythons:
+        try:
+            out = subprocess.run([py, "-c", probe_code], capture_output=True, text=True, timeout=30, env=env)
+            good = out.returncode == 0 and out.stdout.startswith("True")
+            where = "" if PYHOOK in pp else " [with pyhook added to PYTHONPATH for this check only]"
+            check(good, "guard loads in %s (%s)%s" % (py, out.stdout.split()[-1] if good else "", where),
+                  "guard NOT active in %s: %s" % (py, (out.stderr or out.stdout).strip().splitlines()[-1:] ))
+        except Exception as e:
+            check(False, "", "could not run %s: %r" % (py, e))
+    print("\nall good" if ok else "\nsome checks failed")
+    return 0 if ok else 1
+
+
+# -------------------------------------------------------------------- parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="gpuq",
+        description="Cooperative queue for the shared GPU. Every CUDA Python program goes through it.",
+        epilog="Typical flow: gpuq profile -- python train.py --max-steps 20   then   "
+               "gpuq run --vram 3.5G --util 60 --time 25m -- python train.py",
+    )
+    p.add_argument("--version", action="version", version="gpuq " + __version__)
+    sub = p.add_subparsers(dest="command", metavar="COMMAND")
+    sub.required = True
+
+    r = sub.add_parser("run", help="queue a command and run it when the GPU has room",
+                       description="Queue CMD with resource estimates; block until admitted; run it.")
+    r.add_argument("--vram", help="peak VRAM estimate, e.g. 3.5G / 800M (from `gpuq profile`)")
+    r.add_argument("--util", help="GPU saturation estimate in %% (GPU-Util), e.g. 60")
+    r.add_argument("--time", help="expected runtime, e.g. 90s, 25m, 2h")
+    r.add_argument("--exclusive", action="store_true", help="need the whole GPU (default when --vram is missing)")
+    r.add_argument("--from-profile", type=int, metavar="ID", help="use the recommendations of a stored profile")
+    r.add_argument("--name", help="short job name shown in `gpuq status`")
+    r.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
+    r.add_argument("--hard-limit", action="store_true", help="make --vram a hard torch allocator limit (OOM instead of overrun)")
+    r.add_argument("--wait-timeout", help="give up if not admitted within this time")
+    r.set_defaults(fn=cmd_run, takes_cmd=True)
+
+    pr = sub.add_parser("profile", help="measure peak VRAM, GPU saturation and runtime of a command",
+                        description="Run CMD exclusively and measure its peak VRAM, GPU utilization and duration; "
+                                    "prints recommended `gpuq run` flags. Profile a SHORT version of the workload.")
+    pr.add_argument("--max-time", default="5m", help="stop the run after this long (default 5m; 0 = no limit)")
+    pr.add_argument("--extrapolate", metavar="RUN/TOTAL",
+                    help="the profiled run did RUN units (steps/epochs) of a TOTAL-unit real run; scales the GPU phase")
+    pr.add_argument("--interval", type=float, default=0.2, help="sampling interval in seconds (default 0.2)")
+    pr.add_argument("--name", help="job name")
+    pr.add_argument("--wait-timeout", help="give up if not admitted within this time")
+    pr.add_argument("--json", action="store_true", help="machine-readable output")
+    pr.set_defaults(fn=cmd_profile, takes_cmd=True)
+
+    s = sub.add_parser("status", aliases=["st", "ls"], help="show the GPU, running and waiting jobs")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--watch", type=float, nargs="?", const=2.0, metavar="SECS", help="refresh continuously")
+    s.set_defaults(fn=cmd_status)
+
+    h = sub.add_parser("history", help="finished jobs: estimates vs. measured")
+    h.add_argument("-n", type=int, default=20)
+    h.add_argument("--json", action="store_true")
+    h.set_defaults(fn=cmd_history)
+
+    pf = sub.add_parser("profiles", help="stored profiles and their recommendations")
+    pf.add_argument("-n", type=int, default=20)
+    pf.add_argument("--json", action="store_true")
+    pf.set_defaults(fn=cmd_profiles)
+
+    c = sub.add_parser("cancel", help="cancel waiting jobs / SIGTERM running ones")
+    c.add_argument("ids", type=int, nargs="+")
+    c.set_defaults(fn=cmd_cancel)
+
+    cf = sub.add_parser("config", help="show or set policy, e.g. gpuq config headroom_mb=768")
+    cf.add_argument("assignments", nargs="*", metavar="KEY=VALUE")
+    cf.set_defaults(fn=cmd_config)
+
+    i = sub.add_parser("install", help="put gpuq on PATH and enable the CUDA guard for all Python programs")
+    i.add_argument("--no-shell", action="store_true", help="do not touch ~/.bashrc")
+    i.add_argument("--no-session", action="store_true", help="do not write ~/.config/environment.d/60-gpuq.conf")
+    i.set_defaults(fn=cmd_install)
+
+    u = sub.add_parser("uninstall", help="undo `gpuq install` (keeps queue history)")
+    u.set_defaults(fn=cmd_uninstall)
+
+    d = sub.add_parser("doctor", help="check that the queue and the guard are working")
+    d.add_argument("--python", action="append", help="interpreter to check (repeatable; e.g. a venv's python)")
+    d.set_defaults(fn=cmd_doctor)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    opts, cmd = _split_cmd(argv)
+    parser = build_parser()
+    if not cmd and opts and opts[0] in ("run", "profile"):
+        # Allow `gpuq run python x.py` without `--`: options stop at the first non-option word.
+        a, rest = parser.parse_known_args(opts)
+        cmd = rest
+    else:
+        a = parser.parse_args(opts)
+    if cmd and not getattr(a, "takes_cmd", False):
+        parser.error("unexpected command after --")
+    try:
+        return int(a.fn(a, cmd) or 0)
+    except KeyboardInterrupt:
+        return 130

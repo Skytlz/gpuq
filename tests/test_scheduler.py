@@ -1,0 +1,135 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from gpuq.scheduler import JobView, Policy, plan, shadow_time, simulate  # noqa: E402
+from gpuq.units import parse_duration_s, parse_size_mb, parse_util  # noqa: E402
+
+TOTAL, EXTERNAL = 12288, 1536  # 12 GiB card, desktop uses 1.5 GiB
+POL = Policy(headroom_mb=512, util_cap=100, max_running=4, max_temp_c=83, backfill=True)
+CAP = TOTAL - EXTERNAL - 512  # 10240 MiB usable by the queue
+
+
+def J(id, vram=None, util=100, time_s=None, excl=False, prio=0, submit=None, start=None, actual=0):
+    return JobView(id=id, priority=prio, submit_ts=float(id if submit is None else submit), start_ts=start,
+                   vram_mb=vram, util=util, time_s=time_s, exclusive=excl, actual_mb=actual)
+
+
+def used(running):
+    return EXTERNAL + sum(r.actual_mb for r in running)
+
+
+def P(running, waiting, now=100.0, temp=50, policy=POL):
+    return plan(now, running, waiting, TOTAL, used(running), temp, policy)
+
+
+class Units(unittest.TestCase):
+    def test_sizes(self):
+        self.assertEqual(parse_size_mb("3.5G"), 3584)
+        self.assertEqual(parse_size_mb("800M"), 800)
+        self.assertEqual(parse_size_mb("2048"), 2048)
+        self.assertEqual(parse_size_mb("1GiB"), 1024)
+        with self.assertRaises(ValueError):
+            parse_size_mb("lots")
+
+    def test_durations(self):
+        self.assertEqual(parse_duration_s("1h30m"), 5400)
+        self.assertEqual(parse_duration_s("25m"), 1500)
+        self.assertEqual(parse_duration_s("90s"), 90)
+        self.assertEqual(parse_duration_s("90"), 90)
+        with self.assertRaises(ValueError):
+            parse_duration_s("soon")
+
+    def test_util(self):
+        self.assertEqual(parse_util("60%"), 60)
+        self.assertEqual(parse_util("0.6"), 60)
+        self.assertEqual(parse_util("250"), 100)
+
+
+class Admission(unittest.TestCase):
+    def test_empty_gpu_admits_head(self):
+        self.assertEqual(P([], [J(1, vram=4000, util=50)]), [1])
+
+    def test_co_scheduling_within_budgets(self):
+        self.assertEqual(P([], [J(1, 4000, 40), J(2, 4000, 40), J(3, 4000, 40)]), [1, 2])  # 3rd: util 120 > 100
+
+    def test_vram_budget_respects_external_usage(self):
+        # 6000 + 5000 > 10240 usable -> second must wait
+        self.assertEqual(P([], [J(1, 6000, 30), J(2, 5000, 30)]), [1])
+
+    def test_measured_usage_above_estimate_is_charged(self):
+        running = [J(1, vram=2000, util=30, start=0, actual=7000)]
+        self.assertEqual(P(running, [J(2, 4000, 30)]), [])  # 7000 + 4000 > 10240
+        self.assertEqual(P(running, [J(3, 3000, 30)]), [3])
+
+    def test_exclusive_runs_alone(self):
+        self.assertEqual(P([], [J(1, excl=True), J(2, 1000, 10)]), [1])
+        self.assertEqual(P([J(1, excl=True, start=0)], [J(2, 1000, 10)]), [])
+        self.assertEqual(P([J(1, 1000, 10, start=0)], [J(2, excl=True)]), [])
+
+    def test_progress_guarantee_for_oversized_job(self):
+        self.assertEqual(P([], [J(1, vram=20000, util=100)]), [1])
+
+    def test_max_running(self):
+        pol = Policy(headroom_mb=512, util_cap=100, max_running=2)
+        self.assertEqual(P([], [J(i, 500, 10) for i in range(1, 5)], policy=pol), [1, 2])
+
+    def test_priority_then_fifo(self):
+        waiting = [J(1, 6000, 60), J(2, 6000, 60, prio=5), J(3, 6000, 60)]
+        self.assertEqual(P([], waiting), [2])
+
+    def test_hot_gpu_blocks_co_runners_only(self):
+        running = [J(1, 2000, 30, start=0, time_s=600)]
+        self.assertEqual(P(running, [J(2, 1000, 10)], temp=85), [])
+        self.assertEqual(P([], [J(2, 1000, 10)], temp=85), [2])  # alone is fine
+
+
+class Backfill(unittest.TestCase):
+    def setUp(self):
+        # job 1 runs until t=1000 with 70% util; head job 2 needs 60% -> blocked until 1000
+        self.running = [J(1, 4000, 70, time_s=1000, start=0)]
+
+    def test_shadow_time(self):
+        self.assertEqual(shadow_time(100, J(2, 4000, 60), self.running, CAP, POL), 1000)
+
+    def test_short_job_backfills(self):
+        waiting = [J(2, 4000, 60, time_s=600), J(3, 1000, 20, time_s=300)]
+        self.assertEqual(P(self.running, waiting), [3])  # ends at 400 <= 1000
+
+    def test_long_job_does_not_backfill(self):
+        waiting = [J(2, 4000, 60, time_s=600), J(3, 1000, 20, time_s=5000)]
+        self.assertEqual(P(self.running, waiting), [])
+
+    def test_unknown_runtime_job_never_backfills(self):
+        waiting = [J(2, 4000, 60, time_s=600), J(3, 1000, 20, time_s=None)]
+        self.assertEqual(P(self.running, waiting), [])
+
+    def test_no_backfill_when_running_job_has_no_estimate(self):
+        running = [J(1, 4000, 70, time_s=None, start=0)]
+        waiting = [J(2, 4000, 60), J(3, 1000, 20, time_s=10)]
+        self.assertEqual(P(running, waiting), [])
+
+    def test_backfill_disabled(self):
+        pol = Policy(headroom_mb=512, backfill=False)
+        waiting = [J(2, 4000, 60, time_s=600), J(3, 1000, 20, time_s=300)]
+        self.assertEqual(P(self.running, waiting, policy=pol), [])
+
+
+class Simulation(unittest.TestCase):
+    def test_eta_chain(self):
+        running = [J(1, 4000, 70, time_s=1000, start=0)]
+        waiting = [J(2, 4000, 60, time_s=600), J(3, 4000, 60, time_s=100)]
+        eta = simulate(100, running, waiting, TOTAL, used(running), POL)
+        self.assertEqual(eta[2], 1000)   # after job 1
+        self.assertEqual(eta[3], 1600)   # after job 2 (2+3 = 120% util)
+
+    def test_unknown_when_blocked_by_unbounded_job(self):
+        running = [J(1, excl=True, start=0)]
+        eta = simulate(100, running, [J(2, 1000, 10, time_s=60)], TOTAL, used(running), POL)
+        self.assertIsNone(eta[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

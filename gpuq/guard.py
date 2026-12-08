@@ -1,0 +1,298 @@
+"""CUDA-init guard: makes every CUDA Python process go through the queue.
+
+``pyhook/sitecustomize.py`` calls :func:`install` at interpreter startup in
+every Python that has ``pyhook`` on its PYTHONPATH. Installing is cheap: it
+only adds a meta-path finder. Nothing else happens until a gated module is
+imported:
+
+* ``torch`` - gated lazily: after ``import torch`` the guard wraps
+  ``torch.cuda._lazy_init``, the single choke point that both Python
+  (``torch.cuda.*``) and C++ (``tensor.cuda()``, ``device="cuda"``) go through
+  on first CUDA use. CPU-only torch code is never blocked.
+* frameworks that grab the GPU eagerly (cupy, jax, tensorflow, ...;
+  ``gated_imports`` in config) - gated at import time.
+
+On first gated use the process is matched against running jobs: if it (or an
+ancestor, e.g. ``gpuq run`` or a launcher) already holds a slot, it proceeds.
+Otherwise it is submitted as a new job - with estimates from ``GPUQ_VRAM`` /
+``GPUQ_UTIL`` / ``GPUQ_TIME`` if set, else as an *exclusive* job - and blocks
+until admitted. The slot is released at interpreter exit (or reaped if the
+process dies).
+
+Escape hatch for emergencies only: ``GPUQ_DISABLE=1``.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+_INSTALLED = False
+_STATE = {"acquired": False, "job": None, "owned": False, "owner_pid": None, "torch_patched": False,
+          "stats_done": False, "torch_peak_mb": None}
+_LOCK = None
+
+
+def install() -> None:
+    global _INSTALLED
+    if _INSTALLED or os.environ.get("GPUQ_DISABLE") == "1":
+        return
+    _INSTALLED = True
+    targets = {"torch"}
+    try:
+        from . import config  # stdlib-only, cheap
+
+        targets.update(config.load().get("gated_imports") or [])
+    except Exception:
+        pass
+    sys.meta_path.insert(0, _Finder(targets))
+
+
+def _cuda_hidden() -> bool:
+    v = os.environ.get("CUDA_VISIBLE_DEVICES")
+    return v is not None and v.strip() in ("", "-1")
+
+
+class _Finder:
+    """Meta-path finder that wraps the real loader of gated modules."""
+
+    def __init__(self, targets):
+        self.targets = set(targets)
+        self._busy = set()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname not in self.targets or fullname in self._busy:
+            return None
+        self._busy.add(fullname)
+        try:
+            spec = None
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                fs = getattr(finder, "find_spec", None)
+                if fs is None:
+                    continue
+                spec = fs(fullname, path, target)
+                if spec is not None:
+                    break
+        finally:
+            self._busy.discard(fullname)
+        loader = getattr(spec, "loader", None)
+        if spec is None or loader is None or not hasattr(loader, "exec_module"):
+            return spec
+        orig_exec = loader.exec_module
+
+        def exec_module(module, _orig=orig_exec, _name=fullname):
+            if _name == "torch":
+                _orig(module)
+                _safe(_patch_torch)
+            else:
+                acquire("import %s" % _name)
+                _orig(module)
+
+        try:
+            loader.exec_module = exec_module
+        except Exception:
+            pass
+        return spec
+
+    def invalidate_caches(self):
+        pass
+
+
+def _safe(fn, *args):
+    try:
+        return fn(*args)
+    except Exception as e:  # never break the user's program because of the guard
+        if os.environ.get("GPUQ_DEBUG"):
+            sys.stderr.write("[gpuq] guard error in %s: %r\n" % (getattr(fn, "__name__", fn), e))
+
+
+def _patch_torch() -> None:
+    if _STATE["torch_patched"]:
+        return
+    cuda = sys.modules.get("torch.cuda")
+    orig = getattr(cuda, "_lazy_init", None)
+    if orig is None or getattr(orig, "_gpuq", False):
+        return
+
+    def _lazy_init(*args, **kwargs):
+        if not _STATE["acquired"]:
+            acquire("torch CUDA init")
+            if _STATE["acquired"]:
+                result = orig(*args, **kwargs)
+                _safe(_after_torch_init, cuda)
+                return result
+        return orig(*args, **kwargs)
+
+    _lazy_init._gpuq = True
+    _lazy_init.__wrapped__ = orig
+    # torch.cuda submodules did `from torch.cuda import _lazy_init`; patch those names too.
+    for name, mod in list(sys.modules.items()):
+        if (name == "torch.cuda" or name.startswith("torch.cuda.")) and getattr(mod, "_lazy_init", None) is orig:
+            setattr(mod, "_lazy_init", _lazy_init)
+    _STATE["torch_patched"] = True
+
+
+def _after_torch_init(cuda) -> None:
+    import atexit
+
+    atexit.register(_torch_exit_stats)
+    limit = os.environ.get("GPUQ_HARD_LIMIT_MB")
+    if limit:
+        total = cuda.get_device_properties(cuda.current_device()).total_memory / 2**20
+        context_mb = 400  # CUDA context + cuBLAS workspace live outside the caching allocator
+        frac = max(0.01, min(1.0, (float(limit) - context_mb) / total))
+        cuda.set_per_process_memory_fraction(frac)
+
+
+def _torch_exit_stats() -> None:
+    torch = sys.modules.get("torch")
+    if _STATE["stats_done"] or torch is None or not torch.cuda.is_initialized():
+        return
+    _STATE["stats_done"] = True
+    stats = {
+        "pid": os.getpid(),
+        "max_reserved_mb": int(torch.cuda.max_memory_reserved() // 2**20),
+        "max_alloc_mb": int(torch.cuda.max_memory_allocated() // 2**20),
+    }
+    out = os.environ.get("GPUQ_PROFILE_OUT")
+    if out:
+        import json
+
+        with open(os.path.join(out, "torch-%d.json" % os.getpid()), "w") as f:
+            json.dump(stats, f)
+    if _STATE["owned"] and _STATE["job"]:
+        _STATE["torch_peak_mb"] = stats["max_reserved_mb"]
+
+
+def _env_estimates():
+    from .units import parse_duration_s, parse_size_mb, parse_util
+
+    vram = os.environ.get("GPUQ_VRAM")
+    util = os.environ.get("GPUQ_UTIL")
+    tim = os.environ.get("GPUQ_TIME")
+    exclusive = os.environ.get("GPUQ_EXCLUSIVE") == "1" or not vram
+    return {
+        "vram_mb": parse_size_mb(vram) if vram else None,
+        "util": parse_util(util) if util else 100,
+        "time_s": parse_duration_s(tim) if tim else None,
+        "exclusive": exclusive,
+        "priority": int(os.environ.get("GPUQ_PRIORITY", "0") or 0),
+    }
+
+
+def acquire(reason: str = "CUDA") -> None:
+    """Block until this process holds a queue slot (idempotent, thread-safe)."""
+    global _LOCK
+    if _STATE["acquired"] or os.environ.get("GPUQ_DISABLE") == "1" or _cuda_hidden():
+        _STATE["acquired"] = True
+        return
+    if _LOCK is None:
+        import threading
+
+        _LOCK = threading.RLock()
+    with _LOCK:
+        if _STATE["acquired"]:
+            return
+        import time
+
+        for attempt in range(5):
+            try:
+                _acquire_locked(reason)
+                return
+            except _Refused:
+                raise
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                if attempt < 4 and "locked" in str(e).lower():
+                    time.sleep(0.5 * (attempt + 1))  # transient SQLite contention: retry
+                    continue
+                # Fail open: a broken queue must not make the user's program unusable.
+                sys.stderr.write("[gpuq] WARNING: queue unavailable (%r); running unqueued\n" % (e,))
+                _STATE["acquired"] = True
+                return
+
+
+class _Refused(RuntimeError):
+    pass
+
+
+def _acquire_locked(reason: str) -> None:
+    import atexit
+    import time
+
+    from . import client
+    from .units import fmt_dur, fmt_mb
+
+    q = client.Queue()
+    holder = q.holder_for(os.getpid())
+    if holder is not None:
+        _STATE.update(acquired=True, job=holder["id"], owned=False)
+        return
+
+    est = _env_estimates()
+    argv = [os.path.basename(sys.executable)] + list(sys.argv)
+    script = next((a for a in sys.argv if a.endswith(".py")), None)
+    name = os.environ.get("GPUQ_NAME") or (os.path.basename(script) if script else "python")
+    jid = q.submit(
+        name=name,
+        cmd=" ".join(argv),
+        source="guard",
+        vram_mb=est["vram_mb"],
+        util=est["util"],
+        time_s=est["time_s"],
+        exclusive=est["exclusive"],
+        priority=est["priority"],
+        note="auto-queued at %s" % reason,
+    )
+    if est["exclusive"]:
+        client.log(
+            "%s in pid %d, not launched via `gpuq run`: queued as job %d with NO estimates "
+            "-> treated as EXCLUSIVE (whole GPU)." % (reason, os.getpid(), jid)
+        )
+        if client.in_claude():
+            client.log(
+                "Claude: per the GPU policy in ~/.claude/CLAUDE.md, measure first with "
+                "`gpuq profile -- <cmd>`, then submit with `gpuq run --vram .. --util .. --time .. -- <cmd>`."
+            )
+    else:
+        client.log("%s: queued as job %d (vram %s, util %d%%, time %s)" % (
+            reason, jid, fmt_mb(est["vram_mb"]), est["util"], fmt_dur(est["time_s"])))
+
+    t0 = time.time()
+
+    def on_wait(pos, nrun, waited):
+        client.log("job %d waiting for the GPU: position %d, %d running, waited %s" % (jid, pos, nrun, fmt_dur(waited)))
+
+    timeout = os.environ.get("GPUQ_WAIT_TIMEOUT")
+    try:
+        state = q.wait_admitted(jid, on_wait=on_wait, timeout=float(timeout) if timeout else None)
+    except BaseException:
+        q.cancel(jid, reason="interrupted while waiting")
+        raise
+    if state != "running":
+        raise _Refused("[gpuq] job %d was not admitted (%s); not starting CUDA" % (jid, state))
+    if time.time() - t0 > 2:
+        client.log("job %d admitted after %s" % (jid, fmt_dur(time.time() - t0)))
+    os.environ["GPUQ_JOB_ID"] = str(jid)
+    _STATE.update(acquired=True, job=jid, owned=True, owner_pid=os.getpid())
+    atexit.register(_release)
+
+
+def _release() -> None:
+    # A forked child inherits atexit handlers; only the process that queued may release.
+    if not (_STATE["owned"] and _STATE["job"]) or _STATE["owner_pid"] != os.getpid():
+        return
+    try:
+        _torch_exit_stats()
+    except Exception:
+        pass
+    try:
+        from . import client
+
+        client.Queue().finish(_STATE["job"], exit_code=None, torch_peak_mb=_STATE["torch_peak_mb"])
+    except Exception:
+        pass
+    _STATE["owned"] = False
