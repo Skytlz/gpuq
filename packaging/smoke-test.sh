@@ -14,9 +14,9 @@ gpuq run --name smoke --vram 1G --util 10 --time 1m -- python3 -c "print('ran th
 gpuq history | grep smoke
 
 # Per-user setup from a package install: the guard only, no ~/.local/bin link, no
-# per-user app entry (the package ships both).
+# per-user app entry (the package ships both). su -l: a clean login environment.
 useradd -m gpuqtester
-su gpuqtester -c 'set -e; gpuq install; grep -q /usr/lib/gpuq/pyhook ~/.bashrc;
+su -l gpuqtester -c 'set -e; gpuq install; grep -q /usr/lib/gpuq/pyhook ~/.bashrc;
   test ! -e ~/.local/bin/gpuq; test ! -e ~/.local/share/applications/io.gpuq.Monitor.desktop;
   gpuq doctor || true'
 
