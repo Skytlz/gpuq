@@ -47,20 +47,42 @@ def _job_alive(row: sqlite3.Row) -> bool:
     )
 
 
-def _attribute(snap: GpuSnapshot, running: List[sqlite3.Row]) -> Dict[int, int]:
-    """Measured VRAM (MiB) per running job: GPU processes mapped to job trees."""
+def _attribute(snap: GpuSnapshot, running: List[sqlite3.Row]) -> Tuple[Dict[int, int], Dict[int, int]]:
+    """Map GPU processes to running jobs' process trees.
+
+    Returns (VRAM MiB per job id, job id per GPU pid that belongs to a job).
+    """
     roots = {}
     for r in running:
         for p in (r["pid"], r["child_pid"]):
             if p:
                 roots[p] = r["id"]
     usage: Dict[int, int] = {r["id"]: 0 for r in running}
+    owner: Dict[int, int] = {}
     for gpu_pid, mb in snap.procs.items():
         for anc in procs.ancestors(gpu_pid):
             if anc in roots:
                 usage[roots[anc]] += mb
+                owner[gpu_pid] = roots[anc]
                 break
-    return usage
+    return usage, owner
+
+
+SAMPLE_EVERY_S = 2.0
+SAMPLE_RETENTION_DAYS = 30
+
+
+def _summarize(c: sqlite3.Connection, job_id: int) -> None:
+    """Fold a job's usage samples into its row (peak VRAM, mean utilization)."""
+    c.execute(
+        """UPDATE jobs SET
+             peak_vram_mb = MAX(COALESCE(peak_vram_mb, 0),
+                                COALESCE((SELECT MAX(vram_mb) FROM job_samples WHERE job_id=:id), 0)),
+             mean_util = COALESCE((SELECT AVG(COALESCE(sm_util, gpu_util)) FROM job_samples WHERE job_id=:id),
+                                  mean_util)
+           WHERE id=:id""",
+        {"id": job_id},
+    )
 
 
 class Queue:
@@ -69,6 +91,11 @@ class Queue:
         self.db = db or DB()
         self.policy = Policy.from_config(self.cfg)
         self.probe = get_probe(int(self.cfg.get("device_index", 0)))
+
+    def reload_config(self) -> None:
+        """Pick up policy changes made by `gpuq config` or the GUI."""
+        self.cfg = config.load()
+        self.policy = Policy.from_config(self.cfg)
 
     # ------------------------------------------------------------------ submit
     def submit(
@@ -84,15 +111,16 @@ class Queue:
         priority: int = 0,
         pid: Optional[int] = None,
         note: Optional[str] = None,
+        log_path: Optional[str] = None,
     ) -> int:
         pid = pid or os.getpid()
         with self.db.tx() as c:
             cur = c.execute(
                 """INSERT INTO jobs (name, cmd, cwd, source, state, priority, exclusive, vram_mb, util,
-                                     time_s, submit_ts, pid, pid_start, claude, note)
-                   VALUES (?,?,?,?, 'waiting', ?,?,?,?,?,?,?,?,?,?)""",
+                                     time_s, submit_ts, pid, pid_start, claude, note, log_path)
+                   VALUES (?,?,?,?, 'waiting', ?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, cmd, os.getcwd(), source, priority, int(exclusive), vram_mb, util, time_s,
-                 time.time(), pid, procs.start_time(pid), int(in_claude()), note),
+                 time.time(), pid, procs.start_time(pid), int(in_claude()), note, log_path),
             )
             return int(cur.lastrowid)
 
@@ -104,6 +132,7 @@ class Queue:
                     "UPDATE jobs SET state='lost', end_ts=?, note=COALESCE(note,'') || ? WHERE id=?",
                     (time.time(), "owner process exited without releasing", row["id"]),
                 )
+                _summarize(c, row["id"])
 
     def schedule_pass(self) -> Tuple[GpuSnapshot, List[int]]:
         """Reap dead jobs, refresh measurements, admit whatever fits. Returns admitted ids."""
@@ -112,13 +141,26 @@ class Queue:
             self._reap(c)
             running = c.execute("SELECT * FROM jobs WHERE state='running'").fetchall()
             waiting = c.execute("SELECT * FROM jobs WHERE state='waiting'").fetchall()
-            usage = _attribute(snap, running)
+            usage, owner = _attribute(snap, running)
+            sm: Dict[int, int] = {}
+            for pid, jid in owner.items():
+                if pid in snap.proc_util:
+                    sm[jid] = min(100, sm.get(jid, 0) + snap.proc_util[pid])
             for r in running:
                 mb = usage[r["id"]]
                 c.execute(
                     "UPDATE jobs SET cur_vram_mb=?, peak_vram_mb=MAX(COALESCE(peak_vram_mb,0), ?) WHERE id=?",
                     (mb, mb, r["id"]),
                 )
+                if snap.source != "none":
+                    # At most one sample per job every SAMPLE_EVERY_S, whichever client records it.
+                    sm_util = sm.get(r["id"], 0 if (snap.proc_util and mb) else None)
+                    c.execute(
+                        """INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util)
+                           SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
+                             (SELECT 1 FROM job_samples WHERE job_id=? AND ts > ?)""",
+                        (r["id"], snap.ts, mb, sm_util, snap.util, r["id"], snap.ts - SAMPLE_EVERY_S + 0.25),
+                    )
             if not waiting:
                 return snap, []
             now = time.time()
@@ -197,6 +239,11 @@ class Queue:
                    WHERE id=?""",
                 (state, time.time(), exit_code, peak_vram_mb, mean_util, torch_peak_mb, job_id),
             )
+            _summarize(c, job_id)
+            c.execute(
+                "DELETE FROM job_samples WHERE job_id IN (SELECT id FROM jobs WHERE end_ts < ?)",
+                (time.time() - SAMPLE_RETENTION_DAYS * 86400,),
+            )
         try:
             self.schedule_pass()  # hand the freed capacity to the next jobs right away
         except sqlite3.OperationalError:
@@ -251,6 +298,21 @@ class Queue:
             self.policy,
         )
         queued_actual = sum(r["cur_vram_mb"] or 0 for r in running)
+        _usage, owner = _attribute(snap, running)
+        names = {r["id"]: r["name"] for r in running}
+        processes = []
+        for pid, mb in sorted(snap.procs.items(), key=lambda kv: -kv[1]):
+            jid = owner.get(pid)
+            processes.append({
+                "pid": pid,
+                "vram_mb": mb,
+                "kind": snap.proc_kind.get(pid, "compute"),
+                "sm_util": snap.proc_util.get(pid),
+                "name": procs.comm(pid) or "pid %d" % pid,
+                "cmdline": procs.cmdline(pid)[:400],
+                "job_id": jid,
+                "job_name": names.get(jid) if jid else None,
+            })
         return {
             "now": now,
             "gpu": {
@@ -265,7 +327,10 @@ class Queue:
                 "power_limit_w": snap.power_limit_w,
                 "throttle": snap.throttle,
                 "probe_error": self.probe.error,
+                "per_process_util": bool(snap.proc_util),
+                "ts": snap.ts,
             },
+            "processes": processes,
             "policy": dict(self.policy.__dict__),
             "running": [dict(r) for r in running],
             "waiting": [dict(w, est_start=eta.get(w["id"])) for w in waiting],

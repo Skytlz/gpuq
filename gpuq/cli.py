@@ -51,7 +51,7 @@ def cmd_run(a, cmd: List[str]) -> int:
     )
     q.db.close()
     return run_job(cmd, name=a.name, est=est, priority=a.priority, hard_limit=a.hard_limit,
-                   wait_timeout=_opt(parse_duration_s, a.wait_timeout))
+                   wait_timeout=_opt(parse_duration_s, a.wait_timeout), log_file=a.log)
 
 
 def cmd_profile(a, cmd: List[str]) -> int:
@@ -61,7 +61,8 @@ def cmd_profile(a, cmd: List[str]) -> int:
         raise SystemExit("gpuq profile: missing command (usage: gpuq profile [opts] -- python train.py --max-steps 20)")
     max_time = _opt(parse_duration_s, a.max_time)
     res = profile_job(cmd, name=a.name, max_time=max_time or None, interval=a.interval,
-                      extrapolate=a.extrapolate, wait_timeout=_opt(parse_duration_s, a.wait_timeout))
+                      extrapolate=a.extrapolate, wait_timeout=_opt(parse_duration_s, a.wait_timeout),
+                      log_file=a.log)
     if a.json:
         print(json.dumps(res.__dict__, indent=2))
     else:
@@ -199,7 +200,67 @@ def cmd_config(a, _cmd) -> int:
     return 0
 
 
+def cmd_gui(a, _cmd) -> int:
+    try:
+        import gi  # noqa: F401
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+    except (ImportError, ValueError):
+        # Inside a venv without PyGObject: hand over to the system interpreter.
+        sys_py = "/usr/bin/python3"
+        if os.path.exists(sys_py) and os.path.realpath(sys.executable) != os.path.realpath(sys_py):
+            os.execv(sys_py, [sys_py, BIN, "gui"] + a.gui_args)
+        raise SystemExit("gpuq gui needs PyGObject with GTK 4 and libadwaita "
+                         "(Arch: pacman -S python-gobject gtk4 libadwaita)")
+    from .gui.app import main as gui_main
+
+    return gui_main(a.gui_args)
+
+
 # ----------------------------------------------------------- install/doctor
+
+DESKTOP_ID = "io.gpuq.Monitor"
+
+
+def _desktop_paths():
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return (os.path.join(data, "applications", DESKTOP_ID + ".desktop"),
+            os.path.join(data, "icons", "hicolor", "scalable", "apps", DESKTOP_ID + ".svg"))
+
+
+def _desktop_entry() -> str:
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=GPU Queue\n"
+        "GenericName=GPU Job Queue\n"
+        "Comment=Monitor the GPU and manage the jobs queued for it\n"
+        'Exec="%s" "%s" gui\n'
+        "Icon=%s\n"
+        "Terminal=false\n"
+        "Categories=System;Monitor;\n"
+        "Keywords=gpu;cuda;pytorch;nvidia;queue;vram;monitor;\n"
+        "StartupNotify=true\n"
+        "StartupWMClass=%s\n" % (py, BIN, DESKTOP_ID, DESKTOP_ID)
+    )
+
+
+def install_desktop() -> None:
+    entry, icon = _desktop_paths()
+    os.makedirs(os.path.dirname(entry), exist_ok=True)
+    os.makedirs(os.path.dirname(icon), exist_ok=True)
+    with open(entry, "w") as f:
+        f.write(_desktop_entry())
+    shutil.copyfile(os.path.join(REPO, "data", "icons", "hicolor", "scalable", "apps", DESKTOP_ID + ".svg"), icon)
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", os.path.dirname(entry)], capture_output=True)
+    theme = os.path.dirname(os.path.dirname(os.path.dirname(icon)))  # .../icons/hicolor
+    if os.path.exists(os.path.join(theme, "icon-theme.cache")) and shutil.which("gtk-update-icon-cache"):
+        # a stale cache hides icons added after it was built
+        subprocess.run(["gtk-update-icon-cache", "-f", "-t", theme], capture_output=True)
+    print("wrote    %s (+ icon); find it as \"GPU Queue\" in your app grid" % entry)
 
 
 def _bashrc_block() -> str:
@@ -251,6 +312,8 @@ def cmd_install(a, _cmd) -> int:
             f.write("# gpuq: route every CUDA Python program through the GPU queue (%s)\n" % REPO)
             f.write("PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}\n" % PYHOOK)
         print("wrote    %s (applies to GUI-launched apps after the next login)" % envd)
+    if not a.no_desktop:
+        install_desktop()
     config.ensure_home()
     if not os.path.exists(config.config_path()):
         config.save(config.load())
@@ -272,6 +335,10 @@ def cmd_uninstall(a, _cmd) -> int:
     if os.path.exists(envd):
         os.unlink(envd)
         print("removed  %s" % envd)
+    for path in _desktop_paths():
+        if os.path.exists(path):
+            os.unlink(path)
+            print("removed  %s" % path)
     print("Queue state in %s was kept." % config.home())
     return 0
 
@@ -341,6 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
     r.add_argument("--hard-limit", action="store_true", help="make --vram a hard torch allocator limit (OOM instead of overrun)")
     r.add_argument("--wait-timeout", help="give up if not admitted within this time")
+    r.add_argument("--log", metavar="FILE", help="append the command's output to FILE (shown by the GUI)")
     r.set_defaults(fn=cmd_run, takes_cmd=True)
 
     pr = sub.add_parser("profile", help="measure peak VRAM, GPU saturation and runtime of a command",
@@ -353,6 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--name", help="job name")
     pr.add_argument("--wait-timeout", help="give up if not admitted within this time")
     pr.add_argument("--json", action="store_true", help="machine-readable output")
+    pr.add_argument("--log", metavar="FILE", help="append the command's output to FILE")
     pr.set_defaults(fn=cmd_profile, takes_cmd=True)
 
     s = sub.add_parser("status", aliases=["st", "ls"], help="show the GPU, running and waiting jobs")
@@ -381,10 +450,15 @@ def build_parser() -> argparse.ArgumentParser:
     i = sub.add_parser("install", help="put gpuq on PATH and enable the CUDA guard for all Python programs")
     i.add_argument("--no-shell", action="store_true", help="do not touch ~/.bashrc")
     i.add_argument("--no-session", action="store_true", help="do not write ~/.config/environment.d/60-gpuq.conf")
+    i.add_argument("--no-desktop", action="store_true", help="do not add the GPU Queue app to the app grid")
     i.set_defaults(fn=cmd_install)
 
     u = sub.add_parser("uninstall", help="undo `gpuq install` (keeps queue history)")
     u.set_defaults(fn=cmd_uninstall)
+
+    g = sub.add_parser("gui", help="open the GPU Queue desktop app (GTK 4)", add_help=False)
+    g.add_argument("gui_args", nargs=argparse.REMAINDER)
+    g.set_defaults(fn=cmd_gui)
 
     d = sub.add_parser("doctor", help="check that the queue and the guard are working")
     d.add_argument("--python", action="append", help="interpreter to check (repeatable; e.g. a venv's python)")
@@ -394,6 +468,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["gui"]:  # everything after `gui` belongs to the app's own parser
+        return int(cmd_gui(argparse.Namespace(gui_args=argv[1:]), []) or 0)
     opts, cmd = _split_cmd(argv)
     parser = build_parser()
     if not cmd and opts and opts[0] in ("run", "profile"):

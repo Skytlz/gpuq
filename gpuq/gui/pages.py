@@ -1,0 +1,871 @@
+"""The window's pages: Monitor, Queue, Job Log, Profiles, Policy."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import time
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, Optional
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
+
+from .. import config  # noqa: E402
+from ..units import flag_dur, flag_size  # noqa: E402
+from .charts import Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
+from .widgets import (SOURCE, ChartCard, KeyedRows, StatTile, ago, detail_row, dur, gb, label,  # noqa: E402
+                      legend, set_text, state_badge)
+
+THROTTLE = {"sw-power-cap": "power cap", "hw-slowdown": "hardware slowdown", "sw-thermal": "thermal",
+            "hw-thermal": "thermal", "hw-power-brake": "power brake"}
+
+
+def _page_box() -> Gtk.Box:
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=24, margin_bottom=24,
+                   margin_start=18, margin_end=18)
+
+
+def _scrolled(child: Gtk.Widget, max_width: int = 1180) -> Gtk.ScrolledWindow:
+    clamp = Adw.Clamp(maximum_size=max_width, tightening_threshold=max_width - 200)
+    clamp.set_child(child)
+    sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+    sw.set_child(clamp)
+    return sw
+
+
+def _flow(max_per_line: int, min_per_line: int = 1) -> Gtk.FlowBox:
+    fb = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, column_spacing=12, row_spacing=12,
+                     max_children_per_line=max_per_line, min_children_per_line=min_per_line)
+    return fb
+
+
+def _flow_add(fb: Gtk.FlowBox, w: Gtk.Widget) -> None:
+    child = Gtk.FlowBoxChild(focusable=False)
+    child.set_child(w)
+    fb.append(child)
+
+
+def _section(title: str, subtitle: str = "") -> Gtk.Box:
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    box.append(label(title, ["title-4"]))
+    if subtitle:
+        box.append(label(subtitle, ["dim-label"], wrap=True))
+    return box
+
+
+def _flat_button(icon: str, tooltip: str, cb: Callable[[], None]) -> Gtk.Button:
+    b = Gtk.Button(icon_name=icon, tooltip_text=tooltip, valign=Gtk.Align.CENTER)
+    b.add_css_class("flat")
+    b.update_property([Gtk.AccessibleProperty.LABEL], [tooltip])
+    b.connect("clicked", lambda *_: cb())
+    return b
+
+
+# ============================================================== Monitor
+
+
+class MonitorPage(Gtk.Box):
+    """Live GPU monitor: headline numbers, time series, VRAM split, and every
+    program on the GPU split into queued jobs vs. everything else."""
+
+    HISTORY_S = 15 * 60
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self.samples: Deque[Dict[str, Any]] = deque(maxlen=self.HISTORY_S + 120)
+        self.window_s = 300
+        box = _page_box()
+
+        # headline stat tiles
+        self.tiles = {k: StatTile(t) for k, t in (("util", "GPU utilization"), ("vram", "VRAM in use"),
+                                                   ("temp", "Temperature"), ("power", "Power draw"))}
+        tiles = _flow(4, 2)
+        for t in self.tiles.values():
+            _flow_add(tiles, t)
+        box.append(tiles)
+
+        # range filter: one row above everything it scopes
+        head = self.live_head = Gtk.Box(spacing=12)  # stacked vertically by the window's narrow breakpoint
+        head.append(_section("Live", "Sampled about once a second since this window opened."))
+        head.get_first_child().set_hexpand(True)
+        ranges = Gtk.Box(valign=Gtk.Align.CENTER, halign=Gtk.Align.START)
+        ranges.add_css_class("linked")
+        first = None
+        for secs, text in ((60, "1 min"), (300, "5 min"), (900, "15 min")):
+            b = Gtk.ToggleButton(label=text)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.connect("toggled", self._on_range, secs)
+            if secs == 300:
+                b.set_active(True)
+            ranges.append(b)
+        head.append(ranges)
+        box.append(head)
+
+        pct = lambda v: "%d%%" % round(v)  # noqa: E731
+        self.c_util = TimeChart("GPU utilization over time", pct, y_range=(0, 100))
+        self.c_vram = TimeChart("VRAM in use over time, queued jobs and other programs stacked",
+                                lambda v: "%g GB" % round(v, 1), stacked=True)
+        self.c_temp = TimeChart("GPU temperature over time", lambda v: "%d °C" % round(v), min_span=10,
+                                zero_based=False)
+        self.c_power = TimeChart("Power draw over time", lambda v: "%d W" % round(v))
+        self.card_util = ChartCard("GPU utilization", self.c_util)
+        self.card_vram = ChartCard("VRAM", self.c_vram, [
+            (lambda: color("series", 0), "Queued jobs", ""),
+            (lambda: color("series", 1), "Not queued", "")], legend_shape="box")
+        self.card_temp = ChartCard("Temperature", self.c_temp)
+        self.card_power = ChartCard("Power draw", self.c_power)
+        for c in (self.c_util, self.c_vram, self.c_temp, self.c_power):
+            c.set_window(self.window_s)
+        charts = _flow(2, 1)
+        for card in (self.card_util, self.card_vram, self.card_temp, self.card_power):
+            _flow_add(charts, card)
+        box.append(charts)
+
+        # VRAM split
+        split = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        split.add_css_class("card")
+        split.add_css_class("chart-card")
+        sh = Gtk.Box(spacing=8)
+        sh.append(label("VRAM by owner", ["heading"]))
+        self.split_caption = label("", ["caption", "dim-label"], xalign=1.0, ellipsize=True)
+        self.split_caption.set_hexpand(True)
+        sh.append(self.split_caption)
+        split.append(sh)
+        self.split_bar = SegmentedBar("VRAM split between queued jobs, other programs, driver and free memory")
+        split.append(self.split_bar)
+        leg, self.split_figs = legend([
+            (lambda: color("series", 0), "Queued jobs", "—"),
+            (lambda: color("series", 1), "Other programs", "—"),
+            (lambda: color("neutral"), "Driver & unattributed", "—"),
+            (lambda: self.split_bar.ink(0.10), "Free", "—"),
+        ])
+        split.append(leg)
+        box.append(split)
+
+        # programs on the GPU
+        box.append(_section("Programs on the GPU",
+                            "Every process holding GPU memory, from NVML. Queued programs belong to a gpuq job."))
+        self.g_queued = Adw.PreferencesGroup(title="Queued jobs")
+        self.g_other = Adw.PreferencesGroup(
+            title="Not queued", description="The desktop and other programs using the GPU outside the queue.")
+        self.queued_sum = label("", ["dim-label", "numeric"])
+        self.other_sum = label("", ["dim-label", "numeric"])
+        self.g_queued.set_header_suffix(self.queued_sum)
+        self.g_other.set_header_suffix(self.other_sum)
+        box.append(self.g_queued)
+        box.append(self.g_other)
+        self.rows_queued = KeyedRows(self.g_queued, self._make_proc, self._update_proc, lambda p: p["pid"],
+                                     "No queued job is using the GPU")
+        self.rows_other = KeyedRows(self.g_other, self._make_proc, self._update_proc, lambda p: p["pid"],
+                                    "No other programs are using the GPU")
+        self.append(_scrolled(box))
+
+    # ---------------------------------------------------------------- range
+    def _on_range(self, button: Gtk.ToggleButton, secs: int) -> None:
+        self.window_s = secs
+        if button.get_active() and hasattr(self, "c_power"):
+            for c in (self.c_util, self.c_vram, self.c_temp, self.c_power):
+                c.set_window(secs)
+
+    # ------------------------------------------------------------ processes
+    def _make_proc(self, p: dict) -> Adw.ActionRow:
+        row = Adw.ActionRow()
+        row.set_use_markup(False)
+        row.set_title_lines(1)
+        row.set_subtitle_lines(1)
+        row.warn = Gtk.Image(icon_name="dialog-warning-symbolic", tooltip_text="Uses CUDA outside the queue")
+        row.warn.add_css_class("warning")
+        row.add_prefix(row.warn)
+        suffix = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+        row.meter = Meter("share of GPU memory", width=90)
+        row.vram = label("", ["numeric"], xalign=1.0)
+        row.vram.set_width_chars(8)
+        row.sm = label("", ["numeric", "dim-label"], xalign=1.0)
+        row.sm.set_width_chars(8)
+        for w in (row.meter, row.vram, row.sm):
+            suffix.append(w)
+        row.add_suffix(suffix)
+        return row
+
+    def _update_proc(self, row: Adw.ActionRow, p: dict) -> None:
+        total = max(1, self.window.total_mb)
+        if p["job_id"]:
+            title = p["job_name"] or "job %d" % p["job_id"]
+            sub = "job %d · pid %d · %s" % (p["job_id"], p["pid"], p["cmdline"] or p["name"])
+        else:
+            title = p["name"]
+            sub = "%s · pid %d · %s" % (p["kind"], p["pid"], p["cmdline"] or p["name"])
+        if row.get_title() != title:
+            row.set_title(title)
+        if row.get_subtitle() != sub:
+            row.set_subtitle(sub)
+        row.warn.set_visible(not p["job_id"] and p["kind"] == "compute")
+        row.meter.set_value(p["vram_mb"] / total)
+        set_text(row.vram, gb(p["vram_mb"]))
+        set_text(row.sm, "%d%% SM" % p["sm_util"] if p.get("sm_util") is not None else "idle")
+
+    # --------------------------------------------------------------- update
+    def update(self, st: dict) -> None:
+        g, pol = st["gpu"], st["policy"]
+        procs = st["processes"]
+        queued_mb = sum(p["vram_mb"] for p in procs if p["job_id"])
+        other_mb = sum(p["vram_mb"] for p in procs if not p["job_id"])
+        total, used = g["total_mb"] or 0, g["used_mb"] or 0
+        driver_mb = max(0, used - queued_mb - other_mb)
+        self.samples.append({"ts": g.get("ts") or time.time(), "util": g["util"], "used": used, "queued": queued_mb,
+                             "other": max(0, used - queued_mb), "temp": g["temp_c"], "power": g["power_w"]})
+
+        # tiles
+        queued_sm = [p["sm_util"] for p in procs if p["job_id"] and p.get("sm_util") is not None]
+        util_ctx = "device-wide"
+        if queued_sm:
+            util_ctx = "queued jobs: %d%% SM" % min(100, sum(queued_sm))
+        self.tiles["util"].update("—" if g["util"] is None else "%d%%" % g["util"], util_ctx)
+        self.tiles["vram"].update(gb(used), "of %s · %s queued" % (gb(total), gb(queued_mb)))
+        hold = pol.get("max_temp_c")
+        hot = g["temp_c"] is not None and hold is not None and g["temp_c"] >= hold
+        self.tiles["temp"].update("—" if g["temp_c"] is None else "%d °C" % g["temp_c"],
+                                  ("at hold limit: no new co-runners" if hot else "new co-runners held at %d °C" % hold)
+                                  if hold else "", "dialog-warning-symbolic" if hot else None)
+        limits = sorted({THROTTLE.get(t, t) for t in g["throttle"]})
+        self.tiles["power"].update(
+            "—" if g["power_w"] is None else "%d W" % round(g["power_w"]),
+            ("clocks limited: " + ", ".join(limits)) if limits else "of %d W limit" % round(g["power_limit_w"] or 0),
+            "dialog-warning-symbolic" if limits else None)
+
+        # charts
+        pts = list(self.samples)
+        ts = [s["ts"] for s in pts]
+        to_gb = lambda mb: None if mb is None else mb / 1024  # noqa: E731
+        self.c_util.set_data([Series("GPU utilization", 0, list(zip(ts, (s["util"] for s in pts))),
+                                     fmt=lambda v: "%d%%" % round(v))])
+        self.c_vram.y_range = (0, max(1.0, round(total / 1024 * 2) / 2))  # whole card, e.g. 12 GB
+        self.c_vram.set_data([
+            Series("Queued jobs", 0, list(zip(ts, (to_gb(s["queued"]) for s in pts))), fmt=lambda v: "%.1f GB" % v),
+            Series("Not queued", 1, list(zip(ts, (to_gb(s["other"]) for s in pts))), fmt=lambda v: "%.1f GB" % v),
+        ])
+        self.c_temp.threshold = (hold, "new co-runners held at %d °C" % hold) if hold else None
+        self.c_temp.set_data([Series("Temperature", 0, list(zip(ts, (s["temp"] for s in pts))),
+                                     fmt=lambda v: "%d °C" % round(v))])
+        if g["power_limit_w"]:
+            self.c_power.y_range = (0, g["power_limit_w"] * 1.1)
+            self.c_power.threshold = (g["power_limit_w"], "limit %d W" % round(g["power_limit_w"]))
+        self.c_power.set_data([Series("Power", 0, list(zip(ts, (s["power"] for s in pts))),
+                                      fmt=lambda v: "%d W" % round(v))])
+        self.card_util.set_default_readout("now %s" % ("—" if g["util"] is None else "%d%%" % g["util"]))
+        self.card_vram.set_default_readout("now %s of %s" % (gb(used), gb(total)))
+        self.card_temp.set_default_readout("now %s" % ("—" if g["temp_c"] is None else "%d °C" % g["temp_c"]))
+        self.card_power.set_default_readout("now %s" % ("—" if g["power_w"] is None else "%d W" % g["power_w"]))
+        set_text(self.card_vram.figures[0], gb(queued_mb))
+        set_text(self.card_vram.figures[1], gb(max(0, used - queued_mb)))
+
+        # split
+        free = max(0, total - used)
+        parts = [(queued_mb, color("series", 0), "Queued jobs: %s" % gb(queued_mb)),
+                 (other_mb, color("series", 1), "Other programs: %s" % gb(other_mb)),
+                 (driver_mb, color("neutral"), "Driver & unattributed: %s" % gb(driver_mb))]
+        self.split_bar.set_parts(parts, total)
+        for lab, mb in zip(self.split_figs, (queued_mb, other_mb, driver_mb, free)):
+            set_text(lab, gb(mb))
+        cap_left = max(0, free - pol["headroom_mb"])
+        set_text(self.split_caption, "%s of %s used · queue can still hand out %s (keeps %s free)"
+                 % (gb(used), gb(total), gb(cap_left), gb(pol["headroom_mb"])))
+
+        # processes
+        q = [p for p in procs if p["job_id"]]
+        o = [p for p in procs if not p["job_id"]]
+        self.rows_queued.sync(q)
+        self.rows_other.sync(o)
+        set_text(self.queued_sum, "%d · %s" % (len(q), gb(queued_mb)) if q else "")
+        set_text(self.other_sum, "%d · %s" % (len(o), gb(other_mb)) if o else "")
+
+
+# ================================================================ Queue
+
+
+class QueuePage(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        box = _page_box()
+
+        cap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        cap.add_css_class("card")
+        cap.add_css_class("chart-card")
+        cap.append(label("Queue capacity", ["heading"]))
+        cap.append(label("What running jobs have claimed. A waiting job starts when its estimates fit in what is left.",
+                         ["caption", "dim-label"], wrap=True))
+        meters = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=4)
+        self.meters = {}
+        for key, name in (("vram", "VRAM"), ("util", "GPU saturation"), ("jobs", "Running jobs")):
+            # name · status · figure on one line, the bar full width below (fits any window width)
+            head = Gtk.Box(spacing=8)
+            name_l = label(name)
+            name_l.set_hexpand(True)
+            status = Gtk.Box(spacing=4)
+            status.icon = Gtk.Image(icon_name="dialog-warning-symbolic")
+            status.icon.add_css_class("warning")
+            status.text = label("", ["caption"])
+            status.append(status.icon)
+            status.append(status.text)
+            fig = label("", ["numeric"], xalign=1.0)
+            for w in (name_l, status, fig):
+                head.append(w)
+            m = Meter("%s claimed by running jobs" % name)
+            item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            item.append(head)
+            item.append(m)
+            meters.append(item)
+            self.meters[key] = (m, fig, status)
+        cap.append(meters)
+        self.cap_note = label("", ["caption"], wrap=True)
+        cap.append(self.cap_note)
+        box.append(cap)
+
+        self.g_running = Adw.PreferencesGroup(title="Running")
+        self.g_waiting = Adw.PreferencesGroup(title="Waiting", description="In the order they will be considered.")
+        box.append(self.g_running)
+        box.append(self.g_waiting)
+        self.rows_running = KeyedRows(self.g_running, lambda j: self._make_job(j, True), self._update_job,
+                                      lambda j: j["id"], "Nothing is running")
+        self.rows_waiting = KeyedRows(self.g_waiting, lambda j: self._make_job(j, False), self._update_job,
+                                      lambda j: j["id"], "Nothing is waiting")
+        self.append(_scrolled(box, 1000))
+
+    def _make_job(self, j: dict, running: bool) -> Adw.ExpanderRow:
+        row = Adw.ExpanderRow()
+        row.set_use_markup(False)
+        row.job = j
+        row.running = running
+        if not running:
+            row.pos = label("", ["badge", "numeric"], xalign=0.5)
+            row.pos.set_valign(Gtk.Align.CENTER)
+            row.add_prefix(row.pos)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        row.meter = Meter("elapsed versus estimated runtime", width=110)
+        row.progress = label("", ["caption", "numeric"], xalign=1.0)
+        if running:
+            side.append(row.meter)
+        side.append(row.progress)
+        row.add_suffix(side)
+        row.add_suffix(_flat_button("process-stop-symbolic", "Stop job" if running else "Remove from queue",
+                                    lambda: self.window.confirm_cancel(row.job)))
+        row.r_cmd, row.v_cmd = detail_row("Command", monospace=True)
+        row.r_cwd, row.v_cwd = detail_row("Working directory")
+        row.r_src, row.v_src = detail_row("Submitted")
+        row.r_est, row.v_est = detail_row("Estimates")
+        row.r_note, row.v_note = detail_row("Note")
+        for r in (row.r_cmd, row.r_cwd, row.r_src, row.r_est, row.r_note):
+            row.add_row(r)
+        usage = Adw.ActionRow(title="Usage so far", subtitle="VRAM and GPU use over this job's run")
+        usage.add_suffix(_flat_button("power-profile-performance-symbolic", "Show usage",
+                                      lambda: self.window.show_job(row.job)))
+        row.add_row(usage)
+        row.r_log = Adw.ActionRow(title="Output log")
+        row.r_log.set_use_markup(False)
+        row.r_log.add_suffix(_flat_button("document-open-symbolic", "Open log",
+                                          lambda: self.window.open_path(row.job.get("log_path"))))
+        row.add_row(row.r_log)
+        return row
+
+    def _update_job(self, row: Adw.ExpanderRow, j: dict) -> None:
+        row.job = j
+        now = time.time()
+        who = " · from Claude" if j["claude"] else ""
+        if row.running:
+            est = "whole GPU" if j["exclusive"] else "%s est" % gb(j["vram_mb"])
+            sub = "job %d · %s, %s now · %d%%%s" % (j["id"], est, gb(j["cur_vram_mb"]), j["util"], who)
+            el = now - (j["start_ts"] or now)
+            if j["time_s"]:
+                frac = el / j["time_s"]
+                row.meter.set_value(frac, "warning" if frac > 1 else "normal")
+                set_text(row.progress, ("%s of %s" if frac <= 1 else "%s · over %s estimate") % (dur(el), dur(j["time_s"])))
+            else:
+                row.meter.set_value(0)
+                set_text(row.progress, "%s · no estimate" % dur(el))
+        else:
+            est = "whole GPU" if j["exclusive"] else gb(j["vram_mb"])
+            sub = "job %d · %s · %d%% · %s · waiting %s%s" % (j["id"], est, j["util"], dur(j["time_s"]),
+                                                              dur(now - j["submit_ts"]), who)
+            es = j.get("est_start")
+            set_text(row.progress, "start time unknown" if es is None else
+                     ("next up" if es - now < 5 else "starts in ~%s" % dur(es - now)))
+            set_text(row.pos, str(j.get("position", "")))
+        if row.get_title() != (j["name"] or "job %d" % j["id"]):
+            row.set_title(j["name"] or "job %d" % j["id"])
+        if row.get_subtitle() != sub:
+            row.set_subtitle(sub)
+        set_text(row.v_cmd, j["cmd"] or "")
+        set_text(row.v_cwd, j["cwd"] or "")
+        set_text(row.v_src, "%s · %s%s" % (SOURCE.get(j["source"], j["source"]), ago(j["submit_ts"]), who))
+        set_text(row.v_est, "%s · %d%% · %s · priority %d" % (
+            "exclusive" if j["exclusive"] else gb(j["vram_mb"]), j["util"], dur(j["time_s"]) if j["time_s"] else "no time estimate",
+            j["priority"]))
+        row.r_note.set_visible(bool(j["note"]))
+        set_text(row.v_note, j["note"] or "")
+        row.r_log.set_visible(bool(j.get("log_path")))
+        if j.get("log_path") and row.r_log.get_subtitle() != j["log_path"]:
+            row.r_log.set_subtitle(j["log_path"])
+
+    def update(self, st: dict) -> None:
+        g, pol, running, waiting = st["gpu"], st["policy"], st["running"], st["waiting"]
+        cap_mb = max(0, (g["total_mb"] or 0) - g["external_mb"] - pol["headroom_mb"])
+        excl = any(r["exclusive"] for r in running)
+        claimed = sum(max(r["vram_mb"] or 0, r["cur_vram_mb"] or 0) for r in running)
+        util = sum(r["util"] for r in running)
+        vals = {
+            "vram": (cap_mb if excl else claimed, cap_mb, "%s of %s" % (gb(claimed), gb(cap_mb))),
+            "util": (pol["util_cap"] if excl else util, pol["util_cap"], "%d of %d%%" % (util, pol["util_cap"])),
+            "jobs": (len(running), pol["max_running"], "%d of %d" % (len(running), pol["max_running"])),
+        }
+        for key, (used, cap, text) in vals.items():
+            m, fig, status = self.meters[key]
+            frac = used / cap if cap else 1.0
+            sev = "warning" if frac >= 0.9 else "normal"
+            m.set_value(frac, sev)
+            set_text(fig, text)
+            status.icon.set_visible(frac >= 0.9)
+            set_text(status.text, "Full" if frac >= 1 else ("Nearly full" if frac >= 0.9 else ""))
+        notes = []
+        if excl:
+            notes.append("An exclusive job is running, so nothing else can start until it ends.")
+        hold = pol.get("max_temp_c")
+        if hold and g["temp_c"] is not None and g["temp_c"] >= hold and running:
+            notes.append("GPU at %d °C: no new jobs start next to running ones until it cools below %d °C."
+                         % (g["temp_c"], hold))
+        set_text(self.cap_note, " ".join(notes))
+        self.cap_note.set_visible(bool(notes))
+        for i, w in enumerate(waiting):
+            w["position"] = i + 1
+        self.rows_running.sync(running)
+        self.rows_waiting.sync(waiting)
+        self.g_running.set_title("Running (%d)" % len(running) if running else "Running")
+        self.g_waiting.set_title("Waiting (%d)" % len(waiting) if waiting else "Waiting")
+
+
+# ============================================================== Job Log
+
+
+class JobItem(GObject.Object):
+    __gtype_name__ = "GpuqJobItem"
+
+    def __init__(self, row: dict):
+        super().__init__()
+        self.row = row
+
+
+def _order(a, b) -> Gtk.Ordering:
+    a = float("-inf") if a is None else a
+    b = float("-inf") if b is None else b
+    return Gtk.Ordering.SMALLER if a < b else (Gtk.Ordering.LARGER if a > b else Gtk.Ordering.EQUAL)
+
+
+def _runtime(r: dict) -> Optional[float]:
+    return (r["end_ts"] - r["start_ts"]) if r.get("end_ts") and r.get("start_ts") else None
+
+
+def _waited(r: dict) -> Optional[float]:
+    end = r.get("start_ts") or r.get("end_ts")
+    return (end - r["submit_ts"]) if end else None
+
+
+class LogPage(Gtk.Box):
+    """Every queued job that finished, with its measured usage."""
+
+    STATES = ["All results", "Done", "Failed", "Cancelled", "Lost"]
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self.signature = None
+
+        bar = Gtk.Box(spacing=8, margin_top=12, margin_bottom=12, margin_start=18, margin_end=18)
+        self.search = Gtk.SearchEntry(placeholder_text="Filter by job name, command or ID")
+        self.search.set_hexpand(True)
+        self.search.connect("search-changed", lambda *_: self.filter.changed(Gtk.FilterChange.DIFFERENT))
+        self.state = Gtk.DropDown.new_from_strings(self.STATES)
+        self.state.connect("notify::selected", lambda *_: self.filter.changed(Gtk.FilterChange.DIFFERENT))
+        self.count = label("", ["dim-label", "numeric"])
+        for w in (self.search, self.state, self.count):
+            bar.append(w)
+        self.append(bar)
+
+        self.store = Gio.ListStore.new(JobItem)
+        self.filter = Gtk.CustomFilter.new(self._match)
+        filtered = Gtk.FilterListModel.new(self.store, self.filter)
+        self.sorted = Gtk.SortListModel.new(filtered, None)
+        sel = Gtk.SingleSelection.new(self.sorted)
+        sel.set_autoselect(False)
+        sel.set_can_unselect(True)
+        self.view = Gtk.ColumnView.new(sel)
+        self.view.add_css_class("data-table")
+        self.view.set_show_row_separators(True)
+        self.view.set_reorderable(False)
+        self.sorted.set_sorter(self.view.get_sorter())
+        self.view.connect("activate", lambda _v, pos: self.window.show_job(self.sorted.get_item(pos).row))
+
+        id_col = self._col("ID", lambda r: str(r["id"]), lambda r: r["id"], numeric=True)
+        self._col_job()
+        self._col_result()
+        self._col("Finished", lambda r: ago(r.get("end_ts")), lambda r: r.get("end_ts"))
+        self._col("Waited", lambda r: dur(_waited(r)), _waited, numeric=True)
+        self._col("Runtime", lambda r: dur(_runtime(r)), _runtime, numeric=True,
+                  warn=lambda r: bool(r["time_s"] and _runtime(r) and _runtime(r) > r["time_s"] * 1.25 + 30),
+                  tip=lambda r: "estimate %s" % dur(r["time_s"]) if r["time_s"] else "no estimate given")
+        self._col("Peak VRAM", lambda r: gb(r["peak_vram_mb"] or r["torch_peak_mb"]),
+                  lambda r: r["peak_vram_mb"] or r["torch_peak_mb"], numeric=True,
+                  warn=lambda r: bool(r["vram_mb"] and not r["exclusive"] and (r["peak_vram_mb"] or 0) > r["vram_mb"] * 1.1 + 128),
+                  tip=lambda r: "estimate %s" % ("whole GPU" if r["exclusive"] else gb(r["vram_mb"])))
+        self._col("Avg GPU use", lambda r: "—" if r["mean_util"] is None else "%d%%" % round(r["mean_util"]),
+                  lambda r: r["mean_util"], numeric=True,
+                  tip=lambda r: "declared %d%%" % r["util"])
+        self.view.sort_by_column(id_col, Gtk.SortType.DESCENDING)
+
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        sw.set_child(self.view)
+        self.empty = Adw.StatusPage(icon_name="document-open-recent-symbolic", title="No finished jobs yet",
+                                    description="Every queued job appears here when it ends, with its runtime, "
+                                                "peak VRAM and GPU use.")
+        self.stack = Gtk.Stack()
+        self.stack.add_named(sw, "list")
+        self.stack.add_named(self.empty, "empty")
+        self.stack.set_vexpand(True)
+        self.append(self.stack)
+        hint = label("Double-click a job (or press Enter) for its usage charts and output log.",
+                     ["caption", "dim-label"], xalign=0.5, wrap=True)
+        hint.set_justify(Gtk.Justification.CENTER)
+        hint.set_margin_top(6)
+        hint.set_margin_bottom(8)
+        self.append(hint)
+
+    # columns ------------------------------------------------------------
+    def _col(self, title, text, key, numeric=False, warn=None, tip=None, expand=False):
+        f = Gtk.SignalListItemFactory()
+
+        def setup(_f, item):
+            lab = label("", ["numeric"] if numeric else [], xalign=1.0 if numeric else 0.0)
+            item.set_child(lab)
+
+        def bind(_f, item):
+            lab, r = item.get_child(), item.get_item().row
+            lab.set_label(text(r))
+            if warn is not None:
+                (lab.add_css_class if warn(r) else lab.remove_css_class)("warning")
+            lab.set_tooltip_text(tip(r) if tip else None)
+
+        f.connect("setup", setup)
+        f.connect("bind", bind)
+        col = Gtk.ColumnViewColumn.new(title, f)
+        col.set_sorter(Gtk.CustomSorter.new(lambda a, b, *_: _order(key(a.row), key(b.row))))
+        col.set_resizable(True)
+        col.set_expand(expand)
+        self.view.append_column(col)
+        return col
+
+    def _col_job(self):
+        f = Gtk.SignalListItemFactory()
+
+        def setup(_f, item):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.append(label("", ellipsize=True))
+            box.append(label("", ["caption", "dim-label"], ellipsize=True))
+            item.set_child(box)
+
+        def bind(_f, item):
+            box, r = item.get_child(), item.get_item().row
+            box.get_first_child().set_label(r["name"] or "job %d" % r["id"])
+            src = SOURCE.get(r["source"], r["source"] or "")
+            box.get_last_child().set_label(src + (" · from Claude" if r["claude"] else ""))
+            box.set_tooltip_text(r["cmd"] or None)
+
+        f.connect("setup", setup)
+        f.connect("bind", bind)
+        col = Gtk.ColumnViewColumn.new("Job", f)
+        col.set_expand(True)
+        col.set_resizable(True)
+        col.set_sorter(Gtk.CustomSorter.new(
+            lambda a, b, *_: _order((a.row["name"] or "").lower(), (b.row["name"] or "").lower())
+            if (a.row["name"] or "") != (b.row["name"] or "") else Gtk.Ordering.EQUAL))
+        self.view.append_column(col)
+
+    def _col_result(self):
+        f = Gtk.SignalListItemFactory()
+
+        def setup(_f, item):
+            item.set_child(Gtk.Box())
+
+        def bind(_f, item):
+            holder, r = item.get_child(), item.get_item().row
+            child = holder.get_first_child()
+            if child is not None:
+                holder.remove(child)
+            badge = state_badge(r["state"])
+            if r["state"] == "failed" and r["exit_code"] is not None:
+                badge.get_last_child().set_label("Failed (%d)" % r["exit_code"])
+            holder.append(badge)
+
+        f.connect("setup", setup)
+        f.connect("bind", bind)
+        col = Gtk.ColumnViewColumn.new("Result", f)
+        col.set_sorter(Gtk.CustomSorter.new(lambda a, b, *_: _order(a.row["state"], b.row["state"])
+                                            if a.row["state"] != b.row["state"] else Gtk.Ordering.EQUAL))
+        self.view.append_column(col)
+
+    # filtering ----------------------------------------------------------
+    def _match(self, item) -> bool:
+        r = item.row
+        want = self.STATES[self.state.get_selected()].lower()
+        if want != "all results" and r["state"] != want:
+            return False
+        q = self.search.get_text().strip().lower()
+        if not q:
+            return True
+        return q in (r["name"] or "").lower() or q in (r["cmd"] or "").lower() or q == str(r["id"])
+
+    def update(self, history: List[dict]) -> None:
+        sig = tuple((r["id"], r["state"], r["peak_vram_mb"], r["mean_util"]) for r in history)
+        if sig != self.signature:
+            self.signature = sig
+            self.store.splice(0, self.store.get_n_items(), [JobItem(r) for r in history])
+        self.stack.set_visible_child_name("list" if history else "empty")
+        set_text(self.count, ("1 job" if len(history) == 1 else "%d jobs" % len(history)) if history else "")
+
+
+# ============================================================= Profiles
+
+
+class ProfilesPage(Gtk.Box):
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        page = Adw.PreferencesPage()
+        self.group = Adw.PreferencesGroup(
+            title="Measured jobs",
+            description="Results of `gpuq profile`: peak VRAM, GPU saturation and runtime, with the "
+                        "`gpuq run` flags they recommend.")
+        page.add(self.group)
+        self.rows = KeyedRows(self.group, self._make, self._update, lambda p: p["id"],
+                              "No profiles yet. Measure a job with: gpuq profile -- python train.py --max-steps 20")
+        self.append(page)
+        page.set_vexpand(True)
+
+    @staticmethod
+    def flags(p: dict) -> str:
+        if not p["rec_vram_mb"]:
+            return ""
+        out = "--vram %s --util %d" % (flag_size(p["rec_vram_mb"]), p["rec_util"] or 100)
+        if p["rec_time_s"]:
+            out += " --time %s" % flag_dur(p["rec_time_s"])
+        return out
+
+    def _make(self, p: dict) -> Adw.ExpanderRow:
+        row = Adw.ExpanderRow()
+        row.set_use_markup(False)
+        row.profile = p
+        row.add_suffix(_flat_button("edit-copy-symbolic", "Copy recommended gpuq run flags",
+                                    lambda: self.window.copy(self.flags(row.profile), "Copied gpuq run flags")))
+        row.details = []
+        return row
+
+    def _update(self, row: Adw.ExpanderRow, p: dict) -> None:
+        if row.details:
+            return  # profiles never change once written
+        row.profile = p
+        try:
+            argv = shlex.split(p["cmd"] or "")
+        except ValueError:
+            argv = (p["cmd"] or "").split()
+        name = next((os.path.basename(a) for a in argv if a.endswith(".py")), argv[0] if argv else "?")
+        row.set_title("#%d · %s" % (p["id"], name))
+        bits = ["peak %s" % gb(p["peak_vram_mb"] or None),
+                "p90 saturation %s" % ("—" if p["util_p90"] is None else "%d%%" % p["util_p90"]),
+                dur(p["duration_s"]), ago(p["ts"])]
+        if p["truncated"]:
+            bits.append("stopped early")
+        row.set_subtitle(" · ".join(bits))
+        rows = [
+            ("Command", p["cmd"] or "", True),
+            ("Recommended", ("gpuq run %s -- <full command>" % self.flags(p)) if self.flags(p) else
+             "no recommendation (the run never used the GPU)", True),
+            ("Duration", "%s (startup %s, GPU phase %s)%s" % (
+                dur(p["duration_s"]), dur(p["startup_s"]),
+                dur((p["duration_s"] or 0) - (p["startup_s"] or 0)) if p["startup_s"] is not None else "—",
+                " · stopped at --max-time" if p["truncated"] else ""), False),
+            ("Peak VRAM", "%s whole process tree; torch reserved %s / allocated %s" % (
+                gb(p["peak_vram_mb"] or None), gb(p["torch_reserved_mb"]), gb(p["torch_alloc_mb"])), False),
+            ("GPU saturation", "—" if p["util_mean"] is None else "mean %d%%, p90 %d%%, max %d%%" % (
+                p["util_mean"], p["util_p90"], p["util_max"]), False),
+            ("Thermals", "max %s, max %s%s" % (
+                "—" if p["max_temp_c"] is None else "%d °C" % p["max_temp_c"],
+                "—" if p["max_power_w"] is None else "%d W" % p["max_power_w"],
+                (" · clocks limited: " + ", ".join(THROTTLE.get(t, t) for t in p["throttle"].split(","))) if p["throttle"] else ""), False),
+        ]
+        if p["extrapolate"]:
+            rows.append(("Extrapolated", "%s of the real run → %s" % (p["extrapolate"], dur(p["rec_time_s"] and p["rec_time_s"] / 1.2)), False))
+        for title, value, mono in rows:
+            r, _ = detail_row(title, value, monospace=mono)
+            row.add_row(r)
+            row.details.append(r)
+
+    def update(self, profiles: List[dict]) -> None:
+        self.rows.sync(profiles)
+
+
+# =============================================================== Policy
+
+
+class PolicyPage(Gtk.Box):
+    """Scheduling policy (shared by every gpuq client) and installation health."""
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self._loading = False
+        self._save_source = 0
+        page = Adw.PreferencesPage()
+        self.append(page)
+        page.set_vexpand(True)
+
+        g = Adw.PreferencesGroup(
+            title="Scheduling policy",
+            description="Shared by every gpuq client on this machine, saved to %s." % config.config_path())
+        page.add(g)
+        self.rows: Dict[str, Gtk.Widget] = {}
+
+        def spin(key, title, subtitle, lo, hi, step, digits=0):
+            r = Adw.SpinRow.new_with_range(lo, hi, step)
+            r.set_title(title)
+            r.set_subtitle(subtitle)
+            r.set_digits(digits)
+            r.connect("notify::value", self._changed)
+            g.add(r)
+            self.rows[key] = r
+
+        spin("headroom_mb", "VRAM headroom (MB)", "Always kept free for the desktop and other programs", 0, 8192, 128)
+        spin("util_cap", "Saturation budget (%)", "Running jobs' declared GPU use may add up to this", 10, 400, 5)
+        spin("max_running", "Concurrent jobs", "Most queued jobs allowed to run at once", 1, 32, 1)
+        spin("max_temp_c", "Thermal hold (°C)", "At this temperature no new job starts next to running ones", 50, 100, 1)
+        bf = Adw.SwitchRow(title="Backfill short jobs",
+                           subtitle="Let a job jump ahead if it finishes before the blocked one could start")
+        bf.connect("notify::active", self._changed)
+        g.add(bf)
+        self.rows["backfill"] = bf
+        spin("poll_interval_s", "Poll interval (s)", "How often waiting jobs re-check the queue", 0.2, 10, 0.1, 1)
+        gi_row = Adw.EntryRow(title="Frameworks gated at import (comma-separated)")
+        gi_row.set_show_apply_button(True)
+        gi_row.connect("apply", self._changed)
+        g.add(gi_row)
+        self.rows["gated_imports"] = gi_row
+        reset = Adw.ActionRow(title="Restore defaults")
+        rb = Gtk.Button(label="Restore", valign=Gtk.Align.CENTER)
+        rb.connect("clicked", lambda *_: self._restore())
+        reset.add_suffix(rb)
+        g.add(reset)
+
+        self.health = Adw.PreferencesGroup(title="Installation",
+                                           description="What makes every CUDA program go through the queue.")
+        page.add(self.health)
+        self.health_rows = {}
+        for key, title in (("bashrc", "Guard for terminals"), ("session", "Guard for desktop apps"),
+                           ("cli", "gpuq command"), ("claude", "Claude policy"), ("probe", "GPU telemetry"),
+                           ("db", "Queue database")):
+            r = Adw.ActionRow(title=title)
+            r.set_use_markup(False)
+            r.icon = Gtk.Image()
+            r.add_prefix(r.icon)
+            self.health.add(r)
+            self.health_rows[key] = r
+        self.health_rows["db"].add_suffix(_flat_button("folder-open-symbolic", "Open folder",
+                                                       lambda: self.window.open_path(config.home())))
+        self.load()
+
+    def load(self) -> None:
+        cfg = config.load()
+        self._loading = True
+        for key, row in self.rows.items():
+            if isinstance(row, Adw.SpinRow):
+                row.set_value(float(cfg[key]))
+            elif isinstance(row, Adw.SwitchRow):
+                row.set_active(bool(cfg[key]))
+            else:
+                row.set_text(", ".join(cfg[key]))
+        self._loading = False
+
+    def _changed(self, *_):
+        if self._loading:
+            return
+        if self._save_source:
+            GLib.source_remove(self._save_source)
+        self._save_source = GLib.timeout_add(600, self._save)
+
+    def _save(self) -> bool:
+        self._save_source = 0
+        cfg = config.load()
+        for key, row in self.rows.items():
+            if isinstance(row, Adw.SpinRow):
+                cfg[key] = float(row.get_value()) if isinstance(config.DEFAULTS[key], float) else int(row.get_value())
+            elif isinstance(row, Adw.SwitchRow):
+                cfg[key] = row.get_active()
+            else:
+                cfg[key] = [x.strip() for x in row.get_text().split(",") if x.strip()]
+        try:
+            config.save(cfg)
+            self.window.toast("Policy saved. It applies to every gpuq client.")
+        except OSError as e:
+            self.window.toast("Could not save policy: %s" % e)
+        return False
+
+    def _restore(self) -> None:
+        try:
+            config.save(dict(config.DEFAULTS))
+        except OSError as e:
+            self.window.toast("Could not save policy: %s" % e)
+            return
+        self.load()
+        self.window.toast("Policy restored to defaults")
+
+    def update_health(self, st: Optional[dict]) -> None:
+        from ..cli import MARK_BEGIN, PYHOOK, _paths
+
+        link, bashrc, envd = _paths()
+
+        def has(path, needle):
+            try:
+                with open(path) as f:
+                    return needle in f.read()
+            except OSError:
+                return False
+
+        claude_md = os.path.join(os.path.expanduser("~"), ".claude", "CLAUDE.md")
+        checks = {
+            "bashrc": (has(bashrc, MARK_BEGIN), "PYTHONPATH block in %s" % bashrc, "Not installed: run gpuq install"),
+            "session": (has(envd, PYHOOK), "%s (applies after logging in)" % envd, "Not installed: run gpuq install"),
+            "cli": (bool(shutil.which("gpuq")) or os.path.exists(link), shutil.which("gpuq") or link,
+                    "gpuq is not on PATH"),
+            "claude": (has(claude_md, "gpuq"), "%s tells every Claude session to measure, then queue" % claude_md,
+                       "~/.claude/CLAUDE.md has no GPU policy"),
+        }
+        if st:
+            g = st["gpu"]
+            ok = g["source"] in ("nvml", "nvidia-smi", "fake")
+            checks["probe"] = (ok, "%s via %s%s" % (g["name"], g["source"],
+                                                    ", per-process utilization" if g.get("per_process_util") else ""),
+                               g.get("probe_error") or "No GPU telemetry")
+        checks["db"] = (os.path.exists(config.db_path()), config.db_path(), "Not created yet")
+        for key, (ok, good, bad) in checks.items():
+            r = self.health_rows[key]
+            r.icon.set_from_icon_name("object-select-symbolic" if ok else "dialog-warning-symbolic")
+            for c in ("success", "warning"):
+                r.icon.remove_css_class(c)
+            r.icon.add_css_class("success" if ok else "warning")
+            if r.get_subtitle() != (good if ok else bad):
+                r.set_subtitle(good if ok else bad)

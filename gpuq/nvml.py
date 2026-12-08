@@ -45,6 +45,8 @@ class GpuSnapshot:
     power_limit_w: Optional[float] = None
     throttle: List[str] = field(default_factory=list)
     procs: Dict[int, int] = field(default_factory=dict)      # pid -> used MiB
+    proc_kind: Dict[int, str] = field(default_factory=dict)  # pid -> compute | graphics | compute+graphics
+    proc_util: Dict[int, int] = field(default_factory=dict)  # pid -> SM % (latest NVML sample, if supported)
     ts: float = field(default_factory=time.time)
 
     def mem_of(self, pids) -> int:
@@ -73,6 +75,17 @@ class _ProcInfo(ctypes.Structure):  # nvmlProcessInfo_t (v2/v3 API)
 
 class _ProcInfoV1(ctypes.Structure):  # legacy nvmlProcessInfo_v1_t
     _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+
+
+class _ProcUtilSample(ctypes.Structure):  # nvmlProcessUtilizationSample_t
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("timeStamp", ctypes.c_ulonglong),
+        ("smUtil", ctypes.c_uint),
+        ("memUtil", ctypes.c_uint),
+        ("encUtil", ctypes.c_uint),
+        ("decUtil", ctypes.c_uint),
+    ]
 
 
 class NvmlError(RuntimeError):
@@ -106,13 +119,13 @@ class _Nvml:
             for suffix, struct in (("_v3", _ProcInfo), ("_v2", _ProcInfo), ("", _ProcInfoV1)):
                 fn = getattr(self.lib, "nvmlDeviceGet%sRunningProcesses%s" % (kind, suffix), None)
                 if fn is not None:
-                    fns.append((fn, struct))
+                    fns.append((kind.lower(), fn, struct))
                     break
         return fns
 
-    def _processes(self) -> Dict[int, int]:
+    def _processes(self, kinds: Dict[int, str]) -> Dict[int, int]:
         out: Dict[int, int] = {}
-        for fn, struct in self._proc_fns:
+        for kind, fn, struct in self._proc_fns:
             n = 64
             for _ in range(4):
                 arr = (struct * n)()
@@ -128,8 +141,30 @@ class _Nvml:
                     mb = 0 if used == _NOT_AVAILABLE else int(used // MIB)
                     pid = int(arr[i].pid)
                     out[pid] = max(out.get(pid, 0), mb)
+                    kinds[pid] = kind if pid not in kinds or kinds[pid] == kind else "compute+graphics"
                 break
         return out
+
+    def _process_utilization(self) -> Dict[int, int]:
+        """Latest SM % per process over the last ~2.5 s (empty if unsupported)."""
+        fn = getattr(self.lib, "nvmlDeviceGetProcessUtilization", None)
+        if fn is None:
+            return {}
+        since = ctypes.c_ulonglong(int((time.time() - 2.5) * 1e6))
+        count = ctypes.c_uint(0)
+        rc = fn(self.handle, None, ctypes.byref(count), since)
+        if rc not in (0, 7) or count.value == 0:
+            return {}
+        arr = (_ProcUtilSample * (count.value + 8))()
+        count = ctypes.c_uint(count.value + 8)
+        if fn(self.handle, arr, ctypes.byref(count), since) != 0:
+            return {}
+        latest: Dict[int, tuple] = {}
+        for i in range(count.value):
+            s = arr[i]
+            if s.pid not in latest or s.timeStamp > latest[s.pid][0]:
+                latest[int(s.pid)] = (s.timeStamp, min(100, int(s.smUtil)))
+        return {pid: v for pid, (_, v) in latest.items()}
 
     def snapshot(self) -> GpuSnapshot:
         lib, h = self.lib, self.handle
@@ -155,7 +190,8 @@ class _Nvml:
         )
         if fn is not None and fn(h, ctypes.byref(reasons)) == 0:
             snap.throttle = [name for bit, name in _THROTTLE_BITS if reasons.value & bit]
-        snap.procs = self._processes()
+        snap.procs = self._processes(snap.proc_kind)
+        snap.proc_util = self._process_utilization()
         return snap
 
 
@@ -188,17 +224,26 @@ def _smi_snapshot(index: int) -> GpuSnapshot:
         parts = [x.strip() for x in line.split(",")]
         if len(parts) == 2 and parts[0].isdigit():
             snap.procs[int(parts[0])] = num(parts[1], int) or 0
+            snap.proc_kind[int(parts[0])] = "compute"
     return snap
 
 
 def _fake_snapshot(spec: str, index: int) -> GpuSnapshot:
     data = {"name": "Fake GPU", "total_mb": 12288, "used_mb": 512, "util": 0, "temp_c": 40}
+    if spec.startswith("@"):  # test hook: re-read the fake state from a file on every snapshot
+        try:
+            with open(spec[1:]) as f:
+                spec = f.read()
+        except OSError:
+            spec = ""
     if spec.strip() not in ("", "1"):
         data.update(json.loads(spec))
     snap = GpuSnapshot(source="fake", index=index)
     for k, v in data.items():
         if k == "procs":
             v = {int(p): int(mb) for p, mb in v.items()}
+        elif k in ("proc_kind", "proc_util"):
+            v = {int(p): x for p, x in v.items()}
         if hasattr(snap, k):
             setattr(snap, k, v)
     return snap

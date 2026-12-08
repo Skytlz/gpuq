@@ -6,6 +6,7 @@ reaping of dead owners and cancellation - without needing a GPU.
 
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -207,6 +208,82 @@ class Guard(Base):
         holder.communicate()
 
 
+class Usage(Base):
+    def test_samples_are_attributed_to_the_job(self):
+        fake = os.path.join(self.tmp, "gpu.json")
+        with open(fake, "w") as f:
+            json.dump({"total_mb": 12288, "used_mb": 1536}, f)
+        self.env["GPUQ_FAKE_GPU"] = "@" + fake
+        p = self.spawn(GPUQ + ["run", "--vram", "1G", "--util", "20", "--", sys.executable, "-c",
+                               "import time; time.sleep(5)"])
+        child = None
+        for _ in range(50):
+            js = self.jobs() if os.path.exists(os.path.join(self.home, "queue.db")) else []
+            if js and js[0]["child_pid"]:
+                child = js[0]["child_pid"]
+                break
+            time.sleep(0.1)
+        me = os.getpid()  # stands in for a non-queued program such as gnome-shell
+        with open(fake, "w") as f:
+            json.dump({"total_mb": 12288, "used_mb": 2836, "util": 55,
+                       "procs": {str(child): 700, str(me): 600},
+                       "proc_kind": {str(child): "compute", str(me): "graphics"},
+                       "proc_util": {str(child): 40}}, f)
+        time.sleep(2.5)
+        st = json.loads(subprocess.run(GPUQ + ["status", "--json"], env=self.env, capture_output=True,
+                                       text=True, check=True).stdout)
+        by_pid = {pr["pid"]: pr for pr in st["processes"]}
+        self.assertEqual(by_pid[child]["job_id"], 1)
+        self.assertEqual(by_pid[child]["sm_util"], 40)
+        self.assertIsNone(by_pid[me]["job_id"])
+        self.assertEqual(by_pid[me]["kind"], "graphics")
+        self.assertEqual(st["gpu"]["external_mb"], 2836 - 700)
+        rc, _, err = self.wait_all([p])[0]
+        self.assertEqual(rc, 0, err)
+        job = self.jobs()[0]
+        self.assertEqual(job["peak_vram_mb"], 700)
+        self.assertAlmostEqual(job["mean_util"], 40, delta=0.01)
+        conn = sqlite3.connect(os.path.join(self.home, "queue.db"))
+        samples = conn.execute("SELECT ts, vram_mb, sm_util, gpu_util FROM job_samples WHERE job_id=1 ORDER BY ts").fetchall()
+        conn.close()
+        self.assertGreaterEqual(len(samples), 1)
+        self.assertTrue(all(b[0] - a[0] >= 1.7 for a, b in zip(samples, samples[1:])), samples)  # rate-limited
+        self.assertEqual(samples[-1][1:], (700, 40, 55))
+
+    def test_v1_database_is_migrated(self):
+        path = os.path.join(self.home, "queue.db")
+        conn = sqlite3.connect(path)
+        conn.executescript("CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, cmd TEXT, cwd TEXT,"
+                           " source TEXT, state TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,"
+                           " exclusive INTEGER NOT NULL DEFAULT 0, vram_mb INTEGER, util INTEGER NOT NULL DEFAULT 100,"
+                           " time_s REAL, submit_ts REAL NOT NULL, start_ts REAL, end_ts REAL, pid INTEGER,"
+                           " pid_start INTEGER, child_pid INTEGER, child_start INTEGER, exit_code INTEGER,"
+                           " cur_vram_mb INTEGER, peak_vram_mb INTEGER, mean_util REAL, torch_peak_mb INTEGER,"
+                           " claude INTEGER NOT NULL DEFAULT 0, note TEXT);"
+                           "INSERT INTO jobs (name, state, submit_ts) VALUES ('old', 'done', 1);"
+                           "PRAGMA user_version=1;")
+        conn.close()
+        r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        conn.execute("SELECT * FROM job_samples").fetchall()
+        conn.close()
+
+    def test_log_option_captures_output(self):
+        log = os.path.join(self.tmp, "logs", "job.log")
+        p = self.spawn(GPUQ + ["run", "--log", log, "--vram", "1G", "--util", "10", "--", sys.executable, "-c",
+                               "import sys; print('to-stdout'); print('to-stderr', file=sys.stderr)"])
+        rc, out, _ = self.wait_all([p])[0]
+        self.assertEqual(rc, 0)
+        self.assertNotIn("to-stdout", out)
+        with open(log) as f:
+            text = f.read()
+        self.assertIn("to-stdout", text)
+        self.assertIn("to-stderr", text)
+        self.assertEqual(self.jobs()[0]["log_path"], log)
+
+
 class Paths(Base):
     def test_repo_path_resolves_through_pyhook_symlink(self):
         # With pyhook on PYTHONPATH, sitecustomize imports gpuq via the pyhook/gpuq symlink
@@ -243,3 +320,60 @@ class Profile(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Desktop(Base):
+    def test_install_and_uninstall_desktop_entry(self):
+        # Everything under a throwaway HOME: never the real ~/.local or ~/.bashrc.
+        fake_home = os.path.join(self.tmp, "user")
+        os.makedirs(fake_home)
+        env = dict(self.env, HOME=fake_home, XDG_DATA_HOME=os.path.join(fake_home, "share"),
+                   XDG_CONFIG_HOME=os.path.join(fake_home, "config"))
+        r = subprocess.run(GPUQ + ["install", "--no-shell", "--no-session"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        entry = os.path.join(fake_home, "share", "applications", "io.gpuq.Monitor.desktop")
+        icon = os.path.join(fake_home, "share", "icons", "hicolor", "scalable", "apps", "io.gpuq.Monitor.svg")
+        with open(entry) as f:
+            text = f.read()
+        self.assertIn("Icon=io.gpuq.Monitor", text)
+        self.assertIn('"%s" gui' % os.path.join(ROOT, "bin", "gpuq"), text)
+        self.assertTrue(os.path.getsize(icon) > 0)
+        if shutil.which("desktop-file-validate"):
+            v = subprocess.run(["desktop-file-validate", entry], capture_output=True, text=True)
+            self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        self.assertFalse(os.path.exists(os.path.join(fake_home, ".bashrc")))  # --no-shell respected
+        r = subprocess.run(GPUQ + ["uninstall"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(entry))
+        self.assertFalse(os.path.exists(icon))
+
+
+class GuiHelpers(unittest.TestCase):
+    """Pure helpers of the GTK app; skipped where PyGObject/GTK 4 is missing."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from gpuq.gui import charts, widgets
+        except (ImportError, ValueError) as e:
+            raise unittest.SkipTest("GTK 4 / libadwaita not available: %s" % e)
+        cls.charts, cls.widgets = charts, widgets
+
+    def test_fixed_ranges_get_dividing_steps(self):
+        self.assertEqual(self.charts.fit_step(12), (4, True))     # 12 GB card: 0/4/8/12
+        self.assertEqual(self.charts.fit_step(100), (25, True))   # percent
+        self.assertEqual(self.charts.fit_step(242)[1], False)     # no exact divisor: nice step, top unlabeled
+
+    def test_time_axis_steps_and_labels(self):
+        self.assertEqual(self.charts.time_step(300), 60)
+        self.assertEqual(self.charts.time_step(900), 300)
+        self.assertEqual(self.charts._fmt_span(120), "2 min")
+        self.assertEqual(self.charts._fmt_span(45), "45 s")
+
+    def test_formatters(self):
+        w = self.widgets
+        self.assertEqual(w.gb(2048), "2.0 GB")
+        self.assertEqual(w.gb(512), "512 MB")
+        self.assertEqual(w.dur(72), "1 min 12 s")
+        self.assertEqual(w.dur(1680), "28 min")
+        self.assertEqual(w.gb(None), "—")

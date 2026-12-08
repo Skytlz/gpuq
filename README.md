@@ -98,9 +98,10 @@ finishes.
 ```
 gpuq status [--watch] [--json]        GPU, running and waiting jobs, ETAs
 gpuq profile [--extrapolate R/T] [--max-time 5m] [--json] -- CMD
-gpuq run --vram 3.5G --util 60 --time 25m [--name N] [--priority P] [--hard-limit] -- CMD
+gpuq run --vram 3.5G --util 60 --time 25m [--name N] [--priority P] [--hard-limit] [--log FILE] -- CMD
 gpuq run --from-profile N -- CMD
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
+gpuq gui [--page monitor|queue|log|profiles|policy]   the desktop app (below)
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, ...
 gpuq install / uninstall / doctor
@@ -110,7 +111,39 @@ Without the wrapper, a Python program can declare itself:
 `GPUQ_VRAM=2G GPUQ_UTIL=40 GPUQ_TIME=10m python script.py`.
 `--hard-limit` turns `--vram` into a torch allocator cap
 (`set_per_process_memory_fraction`): an overrun then OOMs that job instead of
-its neighbours.
+its neighbours. `--log FILE` (on `run` and `profile`) sends the command's
+output to a file; the app links to it from the job.
+
+**Usage history.** Every scheduling pass also records, at most every 2 s, each
+running job's VRAM and its own SM utilization (NVML per-process counters), plus
+whole-GPU utilization, in `job_samples` (kept 30 days). `gpuq run` runs a pass
+every 2 s while its job is alive, so a job's usage is recorded even when
+nothing else is polling. When the job ends, its peak VRAM and mean
+utilization are summarized onto the job row (what `gpuq history` shows).
+
+## Desktop app (`gpuq gui`)
+
+A GTK 4 / libadwaita app (PyGObject; GTK >= 4.12, libadwaita >= 1.5), listed
+as **GPU Queue** in the app grid after `gpuq install`. It is a normal
+gpuq client: about once a second it runs a scheduling pass on a background thread.
+
+* **Monitor**: utilization, VRAM, temperature and power, now and over the last
+  1/5/15 minutes (VRAM stacked as queued jobs vs. everything else, with the
+  thermal-hold and power-limit lines); VRAM by owner; and **every process on the
+  GPU**, split into *Queued jobs* (owned by a gpuq job) and *Not queued* (GNOME
+  Shell, browsers, anything else), with each one's VRAM and SM use.
+* **Queue**: capacity left (VRAM / saturation / job slots), running jobs with
+  progress against their time estimate, waiting jobs in order with ETAs. Stop
+  or remove a job (with confirmation).
+* **Job Log**: every finished job with its result, wait, runtime, peak VRAM and
+  average GPU use; estimates that were exceeded are flagged. Open a job for its
+  VRAM and GPU-use charts over the run, every detail, and its output log.
+* **Profiles**: stored measurements, with a button that copies the `gpuq run` flags.
+* **Policy**: the shared scheduler settings, plus an installation health check.
+* **+** queues a command from the app (profile it first, or run it with
+  estimates or a stored profile); notifications when jobs finish.
+
+The window adapts down to 360 px (bottom view switcher).
 
 ## Failure handling
 
@@ -129,9 +162,11 @@ its neighbours.
 ## Install
 
 ```
-./bin/gpuq install      # ~/.local/bin/gpuq, PYTHONPATH block in ~/.bashrc, ~/.config/environment.d/60-gpuq.conf
+./bin/gpuq install      # ~/.local/bin/gpuq, PYTHONPATH block in ~/.bashrc, ~/.config/environment.d/60-gpuq.conf,
+                        # and the GPU Queue app entry + icon in ~/.local/share
+gpuq install --no-shell --no-session   # only the command and the app entry
 gpuq doctor --python /path/to/venv/bin/python
-gpuq uninstall          # reverts all three, keeps history
+gpuq uninstall          # reverts all of it, keeps history
 ```
 
 The `PYTHONPATH` block sits at the top of `~/.bashrc` because that file returns
@@ -149,5 +184,6 @@ python3 -m unittest discover -s tests -v
 backfill, thermal hold and ETA simulation. `test_integration.py` runs real
 processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`, covering
 serialization vs. sharing, the VRAM budget, the guard, slot reuse by children,
-cancellation, reaping after SIGKILL, and profiling. The system was also
+cancellation, reaping after SIGKILL, profiling, usage sampling, schema
+migration, and the app's desktop entry. The system was also
 validated on the real GPU with torch 2.15 / CUDA 13.2.

@@ -41,9 +41,20 @@ CREATE TABLE IF NOT EXISTS jobs (
     mean_util     REAL,             -- measured mean device util while running
     torch_peak_mb INTEGER,          -- torch.cuda.max_memory_reserved() at exit
     claude        INTEGER NOT NULL DEFAULT 0,  -- submitted from a Claude Code session
-    note          TEXT
+    note          TEXT,
+    log_path      TEXT              -- where `--log` sent the job's output
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+
+-- Usage of each running job over time (recorded by scheduling passes, <= 1 per 2 s).
+CREATE TABLE IF NOT EXISTS job_samples (
+    job_id   INTEGER NOT NULL,
+    ts       REAL NOT NULL,
+    vram_mb  INTEGER,               -- VRAM of the job's process tree
+    sm_util  INTEGER,               -- SM % of the job's processes (NVML per-process; NULL if unsupported)
+    gpu_util INTEGER                -- device-wide GPU-Util % at that moment
+);
+CREATE INDEX IF NOT EXISTS job_samples_job ON job_samples(job_id, ts);
 
 CREATE TABLE IF NOT EXISTS profiles (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,7 +82,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 """
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 
 class DB:
@@ -97,6 +108,11 @@ class DB:
                     return
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.executescript(SCHEMA)
+                # Idempotent: CREATE IF NOT EXISTS above adds missing tables (job_samples, v3);
+                # missing columns are added here (jobs.log_path, v2).
+                cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+                if "log_path" not in cols:
+                    self.conn.execute("ALTER TABLE jobs ADD COLUMN log_path TEXT")
                 self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 try:
                     os.chmod(self.path, 0o600)

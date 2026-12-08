@@ -9,6 +9,7 @@ import math
 import os
 import shlex
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Set
 
 from . import procs
-from .client import Queue, log
+from .client import SAMPLE_EVERY_S, Queue, log
 from .nvml import Probe
 from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
 
@@ -152,6 +153,13 @@ def _wait_for_slot(q: Queue, jid: int, timeout: Optional[float]) -> str:
     return state
 
 
+def _quiet_pass(q: Queue) -> None:
+    try:
+        q.schedule_pass()
+    except sqlite3.OperationalError:
+        pass
+
+
 def _exit_status(rc: int) -> int:
     return rc if rc >= 0 else 128 - rc
 
@@ -177,8 +185,16 @@ def resolve_estimate(q: Queue, vram, util, time_s, exclusive: bool, from_profile
     return est
 
 
+def _open_log(path: Optional[str]):
+    if not path:
+        return None
+    path = os.path.abspath(os.path.expanduser(path))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return open(path, "ab", buffering=0)
+
+
 def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int, hard_limit: bool,
-            wait_timeout: Optional[float], note: Optional[str] = None) -> int:
+            wait_timeout: Optional[float], note: Optional[str] = None, log_file: Optional[str] = None) -> int:
     q = Queue()
     holder = q.holder_for(os.getpid())
     if holder is not None:
@@ -190,6 +206,7 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         name=name, cmd=shlex.join(cmd) if hasattr(shlex, "join") else " ".join(cmd), source="run",
         vram_mb=None if est.exclusive else est.vram_mb, util=100 if est.exclusive else est.util,
         time_s=est.time_s, exclusive=est.exclusive, priority=priority, note=note,
+        log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
     )
     log("job %d (%s) queued: %s" % (jid, name, est.describe()))
     if est.exclusive and est.source.startswith("default"):
@@ -208,8 +225,10 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
     if hard_limit and est.vram_mb and not est.exclusive:
         env["GPUQ_HARD_LIMIT_MB"] = str(est.vram_mb)
     t0 = time.time()
+    out = _open_log(log_file)
     try:
-        proc = subprocess.Popen(cmd, env=env, preexec_fn=_pdeathsig)
+        proc = subprocess.Popen(cmd, env=env, preexec_fn=_pdeathsig, stdout=out,
+                                stderr=subprocess.STDOUT if out else None)
     except OSError as e:
         log("could not start %r: %s" % (cmd[0], e))
         q.finish(jid, exit_code=127)
@@ -227,26 +246,30 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGHUP, forward)
 
-    sampler = _Sampler(q.probe, lambda: {proc.pid}, interval=2.0)
-    sampler.start()
-    rc = proc.wait()
+    while True:
+        try:
+            rc = proc.wait(timeout=SAMPLE_EVERY_S)
+            break
+        except subprocess.TimeoutExpired:
+            _quiet_pass(q)  # records this job's usage sample; admits others promptly
     elapsed = time.time() - t0
-    sampler.stop()
-    try:
-        sampler.sample()
-    except Exception:
-        pass
-    q.finish(jid, exit_code=rc, peak_vram_mb=sampler.peak_mb or None, mean_util=sampler.mean_util())
+    if out is not None:
+        out.close()
+    q.finish(jid, exit_code=rc)
+    row = q.db.job(jid)
+    peak = (row["peak_vram_mb"] or 0) if row is not None else 0
 
     msg = "job %d finished: exit %d after %s" % (jid, rc, fmt_dur(elapsed))
     if est.time_s:
         msg += " (est %s)" % fmt_dur(est.time_s)
-    if sampler.peak_mb:
-        msg += ", peak VRAM %s" % fmt_mb(sampler.peak_mb)
+    if peak:
+        msg += ", peak VRAM %s" % fmt_mb(peak)
         if est.vram_mb and not est.exclusive:
             msg += " (est %s)" % fmt_mb(est.vram_mb)
+    if row is not None and row["mean_util"] is not None:
+        msg += ", mean GPU use %.0f%%" % row["mean_util"]
     log(msg)
-    if est.vram_mb and not est.exclusive and sampler.peak_mb > est.vram_mb * 1.1 + 128:
+    if est.vram_mb and not est.exclusive and peak > est.vram_mb * 1.1 + 128:
         log("WARNING: job exceeded its VRAM estimate; re-profile and raise --vram next time.")
     if est.time_s and elapsed > est.time_s * 1.25 + 30:
         log("WARNING: job ran %.1fx longer than its --time estimate; update it next time." % (elapsed / est.time_s))
@@ -299,7 +322,8 @@ def _parse_extrapolate(spec: Optional[str]) -> Optional[float]:
 
 
 def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float], interval: float,
-                extrapolate: Optional[str], wait_timeout: Optional[float]) -> ProfileResult:
+                extrapolate: Optional[str], wait_timeout: Optional[float],
+                log_file: Optional[str] = None) -> ProfileResult:
     factor = _parse_extrapolate(extrapolate)
     q = Queue()
     holder = q.holder_for(os.getpid())
@@ -312,6 +336,7 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
         name=jname, cmd=res.cmd, source="profile", vram_mb=None, util=100,
         time_s=(max_time + 45) if max_time else None, exclusive=True,
         note="exclusive profiling run",
+        log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
     )
     res.job_id = jid
     log("profile job %d queued (runs EXCLUSIVE for a clean measurement%s)"
@@ -324,7 +349,9 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
     env = os.environ.copy()
     env.update(GPUQ_JOB_ID=str(jid), GPUQ_PROFILE_OUT=outdir)
     t0 = time.time()
-    proc = subprocess.Popen(cmd, env=env, start_new_session=True, preexec_fn=_pdeathsig)
+    out = _open_log(log_file)
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True, preexec_fn=_pdeathsig, stdout=out,
+                            stderr=subprocess.STDOUT if out else None)
     q.set_child(jid, proc.pid)
 
     def forward(sig, _frame):
@@ -341,8 +368,12 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
     sampler.start()
     stop_ts: Optional[float] = None
     escalation = [(0, signal.SIGINT), (15, signal.SIGTERM), (30, signal.SIGKILL)]
+    last_pass = t0
     while proc.poll() is None:
         now = time.time()
+        if now - last_pass >= SAMPLE_EVERY_S:
+            _quiet_pass(q)
+            last_pass = now
         if max_time and now - t0 > max_time:
             if stop_ts is None:
                 stop_ts = now
@@ -356,6 +387,8 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
                     pass
         time.sleep(0.1)
     end = stop_ts or time.time()
+    if out is not None:
+        out.close()
     sampler.stop()
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, signal.SIG_DFL)

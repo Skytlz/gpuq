@@ -1,0 +1,566 @@
+"""Cairo chart widgets: time-series chart, segmented bar, meter, legend swatch.
+
+Colors follow the dataviz method: two validated categorical slots (blue, orange;
+checked with validate_palette.js against the libadwaita card surface in light
+and dark mode), a neutral gray for non-data "reserved" space, status colors only
+for status, and all text drawn in the widget's own text color, never a series
+color. One y-axis per chart; two measures means two charts.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Callable, List, Optional, Sequence, Tuple
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Adw, Gdk, Gtk, Pango, PangoCairo  # noqa: E402
+
+RGBA = Tuple[float, float, float, float]
+
+PALETTE = {
+    False: {  # light, card surface #ffffff
+        "surface": "#ffffff",
+        "series": ["#257de0", "#f47230"],
+        "neutral": "#c2c2c2",
+        "warning": "#fbb315",
+        "critical": "#dc3c3d",
+    },
+    True: {  # dark, card surface = 8% white over #222226
+        "surface": "#343437",
+        "series": ["#338ced", "#e76624"],
+        "neutral": "#6b6b70",
+        "warning": "#fbb315",
+        "critical": "#dc3c3d",
+    },
+}
+
+
+def hex_rgba(h: str, a: float = 1.0) -> RGBA:
+    h = h.lstrip("#")
+    return (int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255, a)
+
+
+def is_dark() -> bool:
+    return Adw.StyleManager.get_default().get_dark()
+
+
+def color(role: str, index: int = 0, alpha: float = 1.0) -> RGBA:
+    value = PALETTE[is_dark()][role]
+    if isinstance(value, list):
+        value = value[index]
+    return hex_rgba(value, alpha)
+
+
+def _rounded_rect(cr, x, y, w, h, r) -> None:
+    r = max(0.0, min(r, w / 2, h / 2))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def nice_step(span: float, target_ticks: int = 3) -> float:
+    raw = max(span, 1e-9) / target_ticks
+    mag = 10 ** math.floor(math.log10(raw))
+    for m in (1, 2, 2.5, 5, 10):
+        if raw <= m * mag:
+            return m * mag
+    return 10 * mag
+
+
+def fit_step(span: float) -> Tuple[float, bool]:
+    """Tick step for a fixed range: one that divides it into 2-5 parts if any
+    (12 GB -> 4 GB), else a nice step. Returns (step, divides)."""
+    best = None
+    e = math.floor(math.log10(max(span, 1e-9)))
+    for mag in (10 ** (e - 1), 10 ** e):
+        for m in (1, 2, 2.5, 3, 4, 5, 6, 8):
+            step = m * mag
+            n = span / step
+            if abs(n - round(n)) < 1e-6 and 2 <= round(n) <= 5:
+                score = (abs(round(n) - 3.5), round(n))
+                if best is None or score < best[0]:
+                    best = (score, step)
+    return (best[1], True) if best else (nice_step(span), False)
+
+
+TIME_STEPS = (5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400)
+
+
+def time_step(span: float, max_ticks: int = 5) -> float:
+    for st in TIME_STEPS:
+        if span / st <= max_ticks:
+            return st
+    return TIME_STEPS[-1]
+
+
+class _Chart(Gtk.DrawingArea):
+    """Base: redraws on light/dark switches; text ink from the widget's CSS color."""
+
+    def __init__(self, accessible_label: str):
+        super().__init__()
+        self.add_css_class("chart")
+        self.set_draw_func(self._draw)
+        self._style_handler = Adw.StyleManager.get_default().connect("notify::dark", lambda *_: self.queue_draw())
+        self.connect("unrealize", self._on_unrealize)
+        self.update_property([Gtk.AccessibleProperty.LABEL], [accessible_label])
+
+    def _on_unrealize(self, *_):
+        if self._style_handler:
+            Adw.StyleManager.get_default().disconnect(self._style_handler)
+            self._style_handler = None
+
+    def ink(self, alpha: float = 1.0) -> RGBA:
+        c: Gdk.RGBA = self.get_color()
+        return (c.red, c.green, c.blue, c.alpha * alpha)
+
+    def layout(self, s: str, scale: float = 0.82, tabular: bool = True) -> Pango.Layout:
+        """Text in the widget's own font, scaled relative to it (caption size by default)."""
+        layout = self.create_pango_layout(s)
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_scale_new(scale))
+        if tabular:
+            attrs.insert(Pango.attr_font_features_new("tnum=1"))
+        layout.set_attributes(attrs)
+        return layout
+
+    def text(self, cr, s: str, x: float, y: float, align: str = "left", alpha: float = 0.62,
+             scale: float = 0.82, tabular: bool = True) -> Tuple[float, float]:
+        layout = self.layout(s, scale, tabular)
+        w, h = layout.get_pixel_size()
+        if align == "right":
+            x -= w
+        elif align == "center":
+            x -= w / 2
+        cr.set_source_rgba(*self.ink(alpha))
+        cr.move_to(x, y)
+        PangoCairo.show_layout(cr, layout)
+        return w, h
+
+    def _draw(self, area, cr, width, height):  # pragma: no cover - overridden
+        raise NotImplementedError
+
+
+class Series:
+    def __init__(self, name: str, slot: int, points: Optional[Sequence[Tuple[float, Optional[float]]]] = None,
+                 fmt: Optional[Callable[[float], str]] = None):
+        self.name, self.slot = name, slot
+        self.points: List[Tuple[float, Optional[float]]] = list(points or [])
+        self.fmt = fmt
+
+
+class TimeChart(_Chart):
+    """Line/area chart over time with one y-axis, hairline grid, an optional
+    threshold line, and a crosshair (pointer or arrow keys) whose readout - every
+    series at that moment - is reported through ``on_cursor``.
+
+    ``stacked`` draws the series as stacked areas (they must share timestamps).
+    The time range is either a live window ending now, or an explicit range.
+    """
+
+    PAD_T, PAD_R, AXIS_H = 8, 10, 18
+
+    def __init__(self, accessible_label: str, fmt_tick: Callable[[float], str], *, stacked: bool = False,
+                 y_range: Optional[Tuple[float, float]] = None, min_span: float = 1.0, height: int = 150,
+                 gap_s: float = 10.0, axis_mode: str = "ago", zero_based: bool = True):
+        super().__init__(accessible_label)
+        self.fmt_tick, self.stacked, self.y_range = fmt_tick, stacked, y_range
+        self.zero_based = zero_based
+        self.min_span, self.gap_s, self.axis_mode = min_span, gap_s, axis_mode
+        self.series: List[Series] = []
+        self.window_s = 300.0
+        self.t_range: Optional[Tuple[float, float]] = None
+        self.threshold: Optional[Tuple[float, str]] = None
+        self.cursor: Optional[int] = None
+        self.on_cursor: Optional[Callable[[Optional[str]], None]] = None
+        self._plot = (0.0, 0.0, 1.0, 1.0)
+        self.set_content_height(height)
+        self.set_hexpand(True)
+        self.set_focusable(True)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_motion)
+        motion.connect("leave", lambda *_: self._set_cursor(None))
+        self.add_controller(motion)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", lambda *_: self._set_cursor(self._n() - 1 if self._n() else None))
+        focus.connect("leave", lambda *_: self._set_cursor(None))
+        self.add_controller(focus)
+
+    # ---------------------------------------------------------------- data
+    def set_data(self, series: List[Series], t_range: Optional[Tuple[float, float]] = None) -> None:
+        self.series, self.t_range = series, t_range
+        if self.cursor is not None and self.cursor >= self._n():
+            self.cursor = None
+        self.queue_draw()
+        self._report()
+
+    def set_window(self, seconds: float) -> None:
+        self.window_s = seconds
+        self.queue_draw()
+
+    def _n(self) -> int:
+        return len(self.series[0].points) if self.series else 0
+
+    def _times(self) -> Tuple[float, float]:
+        if self.t_range:
+            return self.t_range
+        now = time.time()
+        return (now - self.window_s, now)
+
+    def _visible(self, i: int) -> bool:
+        t0, _ = self._times()
+        return self.series[0].points[i][0] >= t0 - 1
+
+    def _stacked_values(self) -> List[List[Optional[float]]]:
+        """Per series, the top of its band (cumulative when stacked)."""
+        out, acc = [], [0.0] * self._n()
+        for s in self.series:
+            col = []
+            for i, (_, v) in enumerate(s.points[: self._n()]):
+                if v is None:
+                    col.append(None)
+                    continue
+                if self.stacked:
+                    acc[i] += v
+                    col.append(acc[i])
+                else:
+                    col.append(v)
+            out.append(col)
+        return out
+
+    def _y_bounds(self, tops) -> Tuple[float, float, float]:
+        if self.y_range:  # fixed: keep it exactly; ticks need not reach the top
+            lo, hi = self.y_range
+            return lo, hi, fit_step(hi - lo)[0]
+        else:
+            vals = [v for col in tops for i, v in enumerate(col) if v is not None and self._visible(i)]
+            if self.threshold:
+                vals.append(self.threshold[0])
+            if not vals:
+                vals = [0.0, self.min_span]
+            lo = 0.0 if (self.stacked or self.zero_based) and min(vals) >= 0 else min(vals)
+            hi = max(vals)
+            if hi - lo < self.min_span:
+                mid = (hi + lo) / 2
+                lo, hi = mid - self.min_span / 2, mid + self.min_span / 2
+        step = nice_step(hi - lo)
+        lo = math.floor(lo / step) * step
+        hi = math.ceil(hi / step) * step
+        if hi <= lo:
+            hi = lo + step
+        return lo, hi, step
+
+    def _x(self, ts: float) -> float:
+        px, _py, pw, _ph = self._plot
+        t0, t1 = self._times()
+        return px + pw * (ts - t0) / max(1e-9, t1 - t0)
+
+    # --------------------------------------------------------- interaction
+    def _on_motion(self, _ctrl, x, _y):
+        if not self._n():
+            return
+        pts = self.series[0].points
+        best = min(range(len(pts)), key=lambda i: abs(self._x(pts[i][0]) - x))
+        self._set_cursor(best if self._visible(best) else None)
+
+    def _on_key(self, _ctrl, keyval, _code, _state):
+        n = self._n()
+        if not n:
+            return False
+        cur = self.cursor if self.cursor is not None else n - 1
+        moves = {Gdk.KEY_Left: cur - 1, Gdk.KEY_Right: cur + 1, Gdk.KEY_Home: 0, Gdk.KEY_End: n - 1}
+        if keyval not in moves:
+            return False
+        nxt = max(0, min(n - 1, moves[keyval]))
+        while nxt < n - 1 and not self._visible(nxt):
+            nxt += 1
+        self._set_cursor(nxt)
+        return True
+
+    def _set_cursor(self, idx: Optional[int]) -> None:
+        self.cursor = idx
+        self.queue_draw()
+        self._report()
+
+    def describe(self, idx: int) -> str:
+        ts = self.series[0].points[idx][0]
+        parts = []
+        for s in self.series:
+            v = s.points[idx][1] if idx < len(s.points) else None
+            if v is not None:
+                val = (s.fmt or self.fmt_tick)(v)
+                parts.append(val if len(self.series) == 1 else "%s %s" % (val, s.name.lower()))
+        if self.axis_mode == "elapsed" and self.t_range:
+            when = "at %s" % _fmt_elapsed(ts - self.t_range[0])
+        else:
+            age = time.time() - ts
+            when = "now" if age < 2 else ("%d s ago" % age if age < 120 else "%d min ago" % (age // 60))
+        return "%s · %s" % (" · ".join(parts) or "no data", when)
+
+    def _report(self) -> None:
+        if self.on_cursor is not None:
+            self.on_cursor(self.describe(self.cursor) if self.cursor is not None and self._n() else None)
+
+    # ------------------------------------------------------------- drawing
+    def _draw(self, _area, cr, width, height):
+        tops = self._stacked_values()
+        lo, hi, step = self._y_bounds(tops)
+        ticks = []
+        v = lo
+        while v <= hi + step * 0.001:
+            ticks.append(v)
+            v += step
+        gutter = max(self.layout(self.fmt_tick(t)).get_pixel_size()[0] for t in ticks) + 8
+        px, py = gutter, self.PAD_T
+        pw, ph = max(10, width - gutter - self.PAD_R), max(10, height - self.PAD_T - self.AXIS_H)
+        self._plot = (px, py, pw, ph)
+
+        def y_of(val: float) -> float:
+            return py + ph * (1 - (val - lo) / (hi - lo))
+
+        # grid + y ticks (recessive hairlines; baseline one step stronger)
+        cr.set_line_width(1)
+        for t in ticks:
+            yy = round(y_of(t)) + 0.5
+            cr.set_source_rgba(*self.ink(0.22 if t == lo else 0.08))
+            cr.move_to(px, yy)
+            cr.line_to(px + pw, yy)
+            cr.stroke()
+            self.text(cr, self.fmt_tick(t), px - 6, yy - 8, align="right")
+
+        # x axis labels
+        t0, t1 = self._times()
+        span = max(1.0, t1 - t0)
+        st = time_step(span)
+        if self.axis_mode == "elapsed":
+            labels = [(t0 + k * st, _fmt_span(k * st) if k else "start") for k in range(int(span // st) + 1)]
+        else:
+            labels = [(t1, "now")] + [(t1 - k * st, "\u2212" + _fmt_span(k * st)) for k in range(1, int(span // st) + 1)]
+        taken: List[Tuple[float, float]] = []
+        for ts, lab in labels:
+            w = self.layout(lab).get_pixel_size()[0]
+            x = self._x(ts) - w / 2
+            x = min(max(x, px), px + pw - w)  # keep edge labels inside the plot
+            if any(x < b + 12 and x + w > a - 12 for a, b in taken):
+                continue
+            taken.append((x, x + w))
+            self.text(cr, lab, x, py + ph + 3)
+
+        # threshold (reference line, labeled)
+        if self.threshold and lo <= self.threshold[0] <= hi:
+            yy = round(y_of(self.threshold[0])) + 0.5
+            cr.set_source_rgba(*self.ink(0.45))
+            cr.move_to(px, yy)
+            cr.line_to(px + pw, yy)
+            cr.stroke()
+            th = self.layout(self.threshold[1]).get_pixel_size()[1]
+            ty = yy - th - 1 if yy - th - 1 >= py - 4 else yy + 2
+            self.text(cr, self.threshold[1], px + pw - 2, ty, align="right", alpha=0.75)
+
+        n = self._n()
+        if not n:
+            self.text(cr, "collecting…", px + pw / 2, py + ph / 2 - 8, align="center")
+            return
+
+        cr.save()
+        cr.rectangle(px, py - 2, pw, ph + 4)
+        cr.clip()
+        pts0 = self.series[0].points
+        for si in reversed(range(len(self.series))) if self.stacked else range(len(self.series)):
+            s, col = self.series[si], tops[si]
+            below = tops[si - 1] if (self.stacked and si > 0) else None
+            rgba = color("series", s.slot)
+            for seg in _segments(pts0, col, self.gap_s):
+                # area wash (~10%)
+                cr.new_path()
+                for k, i in enumerate(seg):
+                    (cr.move_to if k == 0 else cr.line_to)(self._x(pts0[i][0]), y_of(col[i]))
+                for i in reversed(seg):
+                    base = below[i] if below is not None and below[i] is not None else lo
+                    cr.line_to(self._x(pts0[i][0]), y_of(base))
+                cr.close_path()
+                cr.set_source_rgba(rgba[0], rgba[1], rgba[2], 0.12)
+                cr.fill()
+                # 2px line
+                cr.new_path()
+                for k, i in enumerate(seg):
+                    (cr.move_to if k == 0 else cr.line_to)(self._x(pts0[i][0]), y_of(col[i]))
+                cr.set_line_width(2)
+                cr.set_line_join(1)
+                cr.set_line_cap(1)
+                cr.set_source_rgba(*rgba)
+                cr.stroke()
+        cr.restore()
+
+        idx = self.cursor
+        if idx is not None:
+            x = round(self._x(pts0[idx][0])) + 0.5
+            cr.set_line_width(1)
+            cr.set_source_rgba(*self.ink(0.35))
+            cr.move_to(x, py)
+            cr.line_to(x, py + ph)
+            cr.stroke()
+        else:
+            idx = n - 1
+        for si, s in enumerate(self.series):
+            val = tops[si][idx] if idx < len(tops[si]) else None
+            if val is None:
+                continue
+            x, yy = self._x(pts0[idx][0]), y_of(val)
+            cr.set_source_rgba(*color("surface"))
+            cr.arc(x, yy, 6, 0, 2 * math.pi)  # 2px surface ring
+            cr.fill()
+            cr.set_source_rgba(*color("series", s.slot))
+            cr.arc(x, yy, 4, 0, 2 * math.pi)  # 8px marker
+            cr.fill()
+
+
+def _segments(points, col, gap_s):
+    """Split indices into runs without missing values or long time gaps."""
+    seg: List[int] = []
+    for i, (ts, _) in enumerate(points):
+        if i >= len(col) or col[i] is None:
+            if seg:
+                yield seg
+            seg = []
+            continue
+        if seg and ts - points[seg[-1]][0] > gap_s:
+            yield seg
+            seg = []
+        seg.append(i)
+    if seg:
+        yield seg
+
+
+def _fmt_span(s: float) -> str:
+    if s >= 3600 and s % 3600 == 0:
+        return "%d h" % (s // 3600)
+    return "%d min" % round(s / 60) if s >= 60 and s % 60 == 0 else "%d s" % round(s)
+
+
+def _fmt_elapsed(s: float) -> str:
+    s = int(max(0, s))
+    return "%d:%02d:%02d" % (s // 3600, (s % 3600) // 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+
+
+class SegmentedBar(_Chart):
+    """One whole split into parts: thin 8px bar, fully rounded ends, 2px surface
+    gaps, no text on the bar (the legend beside it carries names and figures)."""
+
+    HEIGHT = 8
+
+    def __init__(self, accessible_label: str):
+        super().__init__(accessible_label)
+        self.parts: List[Tuple[float, RGBA, str]] = []  # (value, rgba, tooltip)
+        self.total = 0.0
+        self.set_content_height(24)  # 8px bar inside a 24px hit area
+        self.set_hexpand(True)
+        self.set_has_tooltip(True)
+        self.connect("query-tooltip", self._on_tooltip)
+
+    def set_parts(self, parts, total: float) -> None:
+        self.parts, self.total = list(parts), float(total)
+        self.queue_draw()
+
+    def _spans(self, width: float):
+        x, out = 0.0, []
+        for value, rgba, tip in self.parts:
+            if value <= 0 or self.total <= 0:
+                continue
+            w = width * min(value, self.total) / self.total
+            out.append((x, w, rgba, tip))
+            x += w
+        return out
+
+    def _on_tooltip(self, _w, x, _y, _kbd, tooltip):
+        for sx, sw, _rgba, tip in self._spans(self.get_width()):
+            if sx <= x < sx + sw:
+                tooltip.set_text(tip)
+                return True
+        return False
+
+    def _draw(self, _area, cr, width, height):
+        y = (height - self.HEIGHT) / 2
+        _rounded_rect(cr, 0, y, width, self.HEIGHT, self.HEIGHT / 2)
+        cr.clip()
+        cr.set_source_rgba(*self.ink(0.10))  # unfilled remainder
+        cr.paint()
+        spans = self._spans(width)
+        for i, (sx, sw, rgba, _tip) in enumerate(spans):
+            last = i == len(spans) - 1 and sx + sw >= width - 0.5
+            gap = 0 if last else 2  # 2px surface gap after every part
+            cr.set_source_rgba(*rgba)
+            cr.rectangle(sx, y, max(0.0, sw - gap), self.HEIGHT)
+            cr.fill()
+            if gap:
+                cr.set_source_rgba(*color("surface"))
+                cr.rectangle(sx + sw - gap, y, gap, self.HEIGHT)
+                cr.fill()
+
+
+class Meter(_Chart):
+    """A single ratio against a limit. The fill carries severity; the track is the
+    fill's own hue at low alpha. Severity always ships with a text label too."""
+
+    HEIGHT = 8
+
+    def __init__(self, accessible_label: str, width: int = -1):
+        super().__init__(accessible_label)
+        self.fraction = 0.0
+        self.severity = "normal"  # normal | warning | critical
+        self.set_content_height(16)
+        if width > 0:
+            self.set_content_width(width)
+        else:
+            self.set_hexpand(True)
+        self.set_valign(Gtk.Align.CENTER)
+
+    def set_value(self, fraction: float, severity: str = "normal") -> None:
+        self.fraction, self.severity = max(0.0, fraction), severity
+        self.queue_draw()
+
+    def _draw(self, _area, cr, width, height):
+        rgba = {"normal": color("series", 0), "warning": color("warning"), "critical": color("critical")}[self.severity]
+        y = (height - self.HEIGHT) / 2
+        _rounded_rect(cr, 0, y, width, self.HEIGHT, self.HEIGHT / 2)
+        cr.set_source_rgba(rgba[0], rgba[1], rgba[2], 0.20)
+        cr.fill()
+        frac = min(1.0, self.fraction)
+        if frac > 0:
+            _rounded_rect(cr, 0, y, max(self.HEIGHT, width * frac), self.HEIGHT, self.HEIGHT / 2)
+            cr.set_source_rgba(*rgba)
+            cr.fill()
+
+
+class Swatch(_Chart):
+    """Legend key. ``shape`` "box" for areas/bars, "line" for line series."""
+
+    def __init__(self, rgba_fn: Callable[[], RGBA], shape: str = "box"):
+        super().__init__("legend key")
+        self.rgba_fn, self.shape = rgba_fn, shape
+        self.set_content_width(14 if shape == "line" else 10)
+        self.set_content_height(10)
+        self.set_valign(Gtk.Align.CENTER)
+        self.update_state([Gtk.AccessibleState.HIDDEN], [True])  # decorative; the legend text names it
+
+    def _draw(self, _area, cr, width, height):
+        cr.set_source_rgba(*self.rgba_fn())
+        if self.shape == "line":
+            cr.set_line_width(2)
+            cr.set_line_cap(1)
+            cr.move_to(1, height / 2)
+            cr.line_to(width - 1, height / 2)
+            cr.stroke()
+        else:
+            _rounded_rect(cr, 0, 0, width, height, 3)
+            cr.fill()

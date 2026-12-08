@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Iterable, List, Optional
 
 
@@ -59,6 +60,26 @@ def belongs_to(pid: int, roots: Iterable[int]) -> bool:
     """Is ``pid`` one of ``roots`` or a descendant of one of them?"""
     rs = set(r for r in roots if r)
     return bool(rs) and any(p in rs for p in ancestors(pid))
+
+
+def comm(pid: int) -> str:
+    """Short program name. The kernel cuts comm at 15 chars, so a cut name is
+    completed from the executable in argv[0] (gnome-remote-de -> gnome-remote-desktop-daemon)."""
+    try:
+        with open("/proc/%d/comm" % pid, "rb") as f:
+            name = f.read().decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+    if len(name) == 15:
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                argv0 = f.read().split(b"\0", 1)[0].decode("utf-8", "replace")
+        except OSError:
+            return name
+        base = os.path.basename(argv0.split(" ", 1)[0])
+        if base.startswith(name):
+            return base
+    return name
 
 
 def cmdline(pid: int) -> str:

@@ -1,0 +1,10 @@
+/* GPU Queue - small additions on top of libadwaita's stylesheet. */
+.stat-tile { padding: 12px 16px; }
+.stat-value { font-size: 1.75em; font-weight: 600; }   /* proportional figures on standalone numbers */
+.chart-card { padding: 14px 16px 12px 16px; }
+.badge {
+  min-width: 24px; min-height: 24px; padding: 0 6px; border-radius: 12px;
+  background: alpha(currentColor, 0.1); font-weight: 700; font-size: 0.85em;
+}
+.chart:focus-visible { outline: 2px solid alpha(@accent_color, 0.6); outline-offset: 2px; border-radius: 6px; }
+columnview.data-table > listview > row > cell { padding-top: 6px; padding-bottom: 6px; }
