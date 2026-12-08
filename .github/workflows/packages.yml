@@ -102,6 +102,13 @@ jobs:
           tag="$GITHUB_REF_NAME"
           git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
           git tag -l --format='%(contents:body)' "$tag" > notes.md
+          # GitHub turns "~" in asset names into ".": publish as gpuq_<tag version>_all.deb
+          # and gpuq-<tag version>.noarch.rpm (the package versions inside are unchanged).
+          v="${tag#v}"
+          mkdir assets
+          cp dist/*.deb "assets/gpuq_${v}_all.deb"
+          cp dist/*.rpm "assets/gpuq-${v}.noarch.rpm"
+          (cd assets && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           pre=""
           case "$tag" in *-rc*|*-alpha*|*-beta*) pre="--prerelease" ;; esac
-          gh release create "$tag" dist/* --verify-tag $pre --title "gpuq ${tag#v}" --notes-file notes.md
+          gh release create "$tag" assets/* --verify-tag $pre --title "gpuq ${tag#v}" --notes-file notes.md
