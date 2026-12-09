@@ -69,7 +69,8 @@ class Base(unittest.TestCase):
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(self.home)
         with open(os.path.join(self.home, "config.json"), "w") as f:
-            json.dump({"poll_interval_s": 0.1, "headroom_mb": 512}, f)
+            # hold_sleep off: no real logind locks while testing (KeepAwake turns it on, with a stand-in)
+            json.dump({"poll_interval_s": 0.1, "headroom_mb": 512, "hold_sleep": False}, f)
         fake = os.path.join(self.tmp, "site")
         os.makedirs(os.path.join(fake, "torch", "cuda"))
         with open(os.path.join(fake, "torch", "__init__.py"), "w") as f:
@@ -193,6 +194,101 @@ class RunWrapper(Base):
         self.assertFalse(process_alive(child), "child should die with its wrapper (PR_SET_PDEATHSIG / Job Object)")
         subprocess.run(GPUQ + ["status"], env=self.env, check=True, capture_output=True)  # runs a reaping pass
         self.assertEqual(self.jobs()[0]["state"], "lost")
+
+
+class KeepAwake(Base):
+    """A running job keeps the computer from going to sleep (gpuq/awake.py)."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.home, "config.json"), "w") as f:
+            json.dump({"poll_interval_s": 0.1, "headroom_mb": 512, "hold_sleep": True}, f)
+        self.calls = os.path.join(self.tmp, "inhibit.log")
+
+    def fake_inhibit(self, refuse=False):
+        """systemd-inhibit on PATH that records its pid and arguments, then holds the lock the
+        way the real one does (until its stdin closes); or refuses, as without logind."""
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        path = os.path.join(bindir, "systemd-inhibit")
+        with open(path, "w") as f:
+            if refuse:
+                f.write('#!/bin/sh\necho "Failed to inhibit: Access denied" >&2\nexit 1\n')
+            else:
+                f.write('#!/bin/sh\necho "$$ $*" >> "%s"\nexec cat\n' % self.calls)
+        os.chmod(path, 0o755)
+        self.env["PATH"] = bindir + os.pathsep + self.env["PATH"]
+
+    # The job checks that the lock is held while it runs.
+    CHECK = ("import os; pid, args = open(%r).read().split(' ', 1); os.kill(int(pid), 0); "
+             "print('held: ' + args.strip())")
+
+    def lock_pid(self):
+        with open(self.calls) as f:
+            return int(f.read().split()[0])
+
+    def assert_released(self, pid):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+        self.fail("the sleep lock outlived its job")
+
+    @unittest.skipIf(WINDOWS, "systemd-inhibit")
+    def test_a_running_job_holds_off_sleep_until_it_ends(self):
+        self.fake_inhibit()
+        r = subprocess.run(GPUQ + ["run", "--name", "awake", "--vram", "1G", "--util", "10", "--time", "10s", "--",
+                                   sys.executable, "-c", self.CHECK % self.calls],
+                           env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--what=sleep", r.stdout)
+        self.assertIn("--mode=block", r.stdout)
+        self.assertIn("--why=awake (job 1) is running", r.stdout)
+        self.assert_released(self.lock_pid())
+
+    @unittest.skipIf(WINDOWS, "systemd-inhibit")
+    def test_a_guarded_program_holds_off_sleep_until_it_exits(self):
+        self.fake_inhibit()
+        code = "import torch; torch.cuda._lazy_init(); " + self.CHECK % self.calls
+        r = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertIn("held: --what=sleep", r.stdout, r.stderr)
+        self.assert_released(self.lock_pid())
+
+    @unittest.skipIf(WINDOWS, "systemd-inhibit")
+    def test_a_job_runs_anyway_when_sleep_cant_be_held(self):
+        self.fake_inhibit(refuse=True)
+        r = subprocess.run(GPUQ + ["run", "--name", "x", "--vram", "1G", "--util", "10", "--time", "10s", "--",
+                                   sys.executable, "-c", "print('ran')"], env=self.env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ran", r.stdout)
+        self.assertIn("can't keep the computer awake while job 1 runs: Failed to inhibit: Access denied", r.stderr)
+
+    @unittest.skipIf(WINDOWS, "systemd-inhibit")
+    def test_switched_off_it_holds_nothing(self):
+        self.fake_inhibit()
+        subprocess.run(GPUQ + ["config", "hold_sleep=false"], env=self.env, capture_output=True, timeout=60)
+        r = subprocess.run(GPUQ + ["run", "--name", "x", "--vram", "1G", "--util", "10", "--time", "10s", "--",
+                                   sys.executable, "-c", "print('ran')"], env=self.env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.calls))
+
+    @unittest.skipUnless(WINDOWS, "SetThreadExecutionState")
+    def test_windows_keeps_itself_awake_and_lets_go(self):
+        from gpuq import awake
+
+        h, why_not = awake.hold("test", {"hold_sleep": True})
+        self.assertIsNone(why_not)
+        h.release()
+        r = subprocess.run(GPUQ + ["run", "--name", "x", "--vram", "1G", "--util", "10", "--time", "10s", "--",
+                                   sys.executable, "-c", "print('ran')"], env=self.env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("can't keep the computer awake", r.stderr)
 
 
 class Guard(Base):

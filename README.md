@@ -258,7 +258,18 @@ this job or a running one can crash.
 jobs keep their places, new jobs join the line, and `gpuq start ID` still starts
 one by hand. `gpuq resume` (Start in the app) lets the queue go again.
 
-### Shutdown, restart and closed terminals
+### Sleep, shutdown, restart and closed terminals
+
+While a job runs, its gpuq process keeps the computer from going to sleep
+(`hold_sleep`, on by default; "Keep the computer awake while a job runs" on the
+app's Policy page): a GPU program running across suspend and resume can crash, or
+leave the screen black on some systems. On Linux this is a logind sleep inhibitor
+(`systemd-inhibit --list` shows it as GPU Queue), so suspend waits, whether
+automatic or by hand; `systemctl suspend -i` overrides it with an admin password,
+and closing a laptop's lid still suspends. On Windows, Windows doesn't sleep on its
+own while a job runs, but Sleep chosen by hand still works. The lock goes with the
+job's gpuq process, however that ends. Waiting jobs don't hold it: they come
+through a suspend unharmed.
 
 The queue lives in a file, so it survives a restart, and suspend doesn't touch
 it at all. What doesn't survive a shutdown is the `gpuq run` process that holds
@@ -301,7 +312,7 @@ can't start jobs in a paused queue or mark parked jobs `lost`.
 * **Dead owners**: every job records its owner PID plus `/proc` start time, so
   a reused PID isn't mistaken for the owner. A pass that finds the owner gone
   marks the job `lost` and frees its slot, or parks it if it can be restarted
-  (see [Shutdown, restart and closed terminals](#shutdown-restart-and-closed-terminals)).
+  (see [Sleep, shutdown, restart and closed terminals](#sleep-shutdown-restart-and-closed-terminals)).
 * **Orphans**: `gpuq run` children get `PR_SET_PDEATHSIG`, so killing the
   wrapper kills the job rather than leaving an untracked GPU user.
 * **Signals**: Ctrl-C while waiting cancels the queue entry; SIGTERM parks it and

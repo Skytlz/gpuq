@@ -20,6 +20,7 @@ from typing import Callable, List, Optional, Set
 
 from . import config, procs
 from .client import SAMPLE_EVERY_S, Queue, QueueError, drop_spec, load_spec, log, save_spec
+from .awake import hold as hold_awake
 from .energy import fmt_energy_cost
 from .nvml import Probe
 from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
@@ -487,9 +488,29 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
     return _run_admitted(q, jid, cmd, dict(os.environ), est, hard_limit, log_file)
 
 
+def _keep_awake(q: Queue, jid: int):
+    """Keep the computer from sleeping while job ``jid`` runs (None: off, or not possible)."""
+    row = q.db.job(jid)
+    name = (row["name"] if row is not None else None) or "job %d" % jid
+    awake, why_not = hold_awake("%s (job %d) is running" % (name, jid), q.cfg)
+    if why_not:
+        log("can't keep the computer awake while job %d runs: %s" % (jid, why_not))
+    return awake
+
+
 def _run_admitted(q: Queue, jid: int, cmd: List[str], env: dict, est: Estimate, hard_limit: bool,
                   log_file: Optional[str]) -> int:
-    """Run admitted job ``jid``'s command and record how it went."""
+    """Run admitted job ``jid``'s command and record how it went, keeping the computer awake."""
+    awake = _keep_awake(q, jid)
+    try:
+        return _run_command(q, jid, cmd, env, est, hard_limit, log_file)
+    finally:
+        if awake is not None:
+            awake.release()
+
+
+def _run_command(q: Queue, jid: int, cmd: List[str], env: dict, est: Estimate, hard_limit: bool,
+                 log_file: Optional[str]) -> int:
     env["GPUQ_JOB_ID"] = str(jid)
     if hard_limit and est.vram_mb and not est.exclusive:
         env["GPUQ_HARD_LIMIT_MB"] = str(est.vram_mb)
@@ -647,6 +668,7 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
     env.update(GPUQ_JOB_ID=str(jid), GPUQ_PROFILE_OUT=outdir)
     t0 = time.time()
     out = _open_log(log_file)
+    awake = _keep_awake(q, jid)
     child = _Child(cmd, env, out, new_session=True)
     proc = child.proc
     q.set_child(jid, proc.pid)
@@ -689,6 +711,8 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
         time.sleep(0.1)
     end = stop_ts or time.time()
     child.close()
+    if awake is not None:
+        awake.release()
     if out is not None:
         out.close()
     sampler.stop()

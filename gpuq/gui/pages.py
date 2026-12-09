@@ -1099,10 +1099,16 @@ class PolicyPage(Gtk.Box):
         self.rows["currency"] = cur
 
         boot = Adw.PreferencesGroup(
-            title="Shutdown and restart",
+            title="Sleep, shutdown and restart",
             description="Jobs waiting when the computer shuts down stay in the queue. Jobs that were running are "
                         "marked interrupted and not run again.")
         page.add(boot)
+        hs = Adw.SwitchRow(title="Keep the computer awake while a job runs",
+                           subtitle="Sleep chosen by hand still works; only sleeping on its own waits" if os.name == "nt"
+                           else "Suspend, automatic or by hand, waits until running jobs end")
+        hs.connect("notify::active", self._changed)
+        boot.add(hs)
+        self.rows["hold_sleep"] = hs
         sl = Adw.SwitchRow(title="Start waiting jobs when I log in",
                            subtitle="Off: after a restart the queue stays paused until you press Start")
         sl.connect("notify::active", self._changed)
@@ -1177,7 +1183,7 @@ class PolicyPage(Gtk.Box):
         if now != before or now != autostart_enabled():
             set_autostart(now)
 
-    KEEP_ON_RESTORE = ("energy_price", "currency", "start_at_login")  # not scheduling policy: in other groups
+    KEEP_ON_RESTORE = ("energy_price", "currency", "start_at_login", "hold_sleep")  # not scheduling policy
 
     def _restore(self) -> None:
         try:

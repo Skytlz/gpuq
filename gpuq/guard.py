@@ -328,7 +328,12 @@ def _acquire_locked(reason: str) -> None:
     if time.time() - t0 > 2:
         client.log("job %d admitted after %s" % (jid, fmt_dur(time.time() - t0)))
     os.environ["GPUQ_JOB_ID"] = str(jid)
-    _STATE.update(acquired=True, job=jid, owned=True, owner_pid=os.getpid())
+    from .awake import hold
+
+    awake, why_not = hold("%s (job %d) is running" % (name, jid), q.cfg)
+    if why_not:
+        client.log("can't keep the computer awake while job %d runs: %s" % (jid, why_not))
+    _STATE.update(acquired=True, job=jid, owned=True, owner_pid=os.getpid(), awake=awake)
     atexit.register(_release)
 
 
@@ -354,4 +359,6 @@ def _release() -> None:
         q.finish(_STATE["job"], exit_code=None, torch_peak_mb=_STATE["torch_peak_mb"])
     except Exception:
         pass
+    if _STATE.get("awake") is not None:
+        _STATE["awake"].release()
     _STATE["owned"] = False
