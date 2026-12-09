@@ -343,7 +343,15 @@ def _release() -> None:
     try:
         from . import client
 
-        client.Queue().finish(_STATE["job"], exit_code=None, torch_peak_mb=_STATE["torch_peak_mb"])
+        q = client.Queue()
+        try:
+            # Record this job's VRAM while the process still holds it. Usage is sampled by
+            # whichever gpuq clients run scheduling passes, so a guarded program that runs
+            # alone and briefly would otherwise finish with no measurement at all.
+            q.schedule_pass()
+        except Exception:
+            pass
+        q.finish(_STATE["job"], exit_code=None, torch_peak_mb=_STATE["torch_peak_mb"])
     except Exception:
         pass
     _STATE["owned"] = False

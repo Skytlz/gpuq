@@ -30,7 +30,7 @@ import textwrap
 import time
 import traceback
 
-HWTEST_VERSION = 1
+HWTEST_VERSION = 2
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 GPUQ = [sys.executable, os.path.join(ROOT, "bin", "gpuq")]
@@ -362,8 +362,8 @@ def guard(E, report, guard_mb):
     ev_a, ev_b = events(oa), events(ob)
     res = {"rc": [ra, rb], "jobs": jobs, "status_while_waiting": status.splitlines(),
            "err_a": tail(ea, 4), "err_b": tail(eb, 4)}
-    if ev_a and ev_b and len(jobs) == 2:
-        res["b_cuda_after_a_end_s"] = round(ev_b[0]["t"] - (jobs[0]["end_ts"] or 0), 2)
+    if ev_a and ev_b and len(jobs) == 2 and jobs[0]["end_ts"]:
+        res["b_cuda_after_a_end_s"] = round(ev_b[0]["t"] - jobs[0]["end_ts"], 2)
     report["guard"] = res
 
 
@@ -373,6 +373,10 @@ def doctor(E, report):
 
 
 # ------------------------------------------------------------------ verdicts
+
+
+def _r(x, nd=1):
+    return round(x, nd) if isinstance(x, float) else x
 
 
 def verdicts(report, alloc_mb):
@@ -395,12 +399,12 @@ def verdicts(report, alloc_mb):
     pk = r.get("peak_vram_mb") or 0
     check("gpuq run", r.get("rc") == 0 and r.get("state") == "done" and alloc_mb <= pk <= alloc_mb + 1024
           and r.get("samples", 0) > 0, "rc %s, %s, peak %s MiB, %s samples, mean util %s" %
-          (r.get("rc"), r.get("state"), pk, r.get("samples"), r.get("mean_util")))
+          (r.get("rc"), r.get("state"), pk, r.get("samples"), _r(r.get("mean_util"))))
     p = report.get("profile", {})
     pk = p.get("peak_vram_mb") or 0
     check("gpuq profile", p.get("rc") == 0 and alloc_mb <= pk <= alloc_mb + 1024 and (p.get("util_mean") or 0) > 0,
-          "rc %s, peak %s MiB, util mean %s / p90 %s, %s s" % (p.get("rc"), pk, p.get("util_mean"), p.get("util_p90"),
-                                                              p.get("duration_s")))
+          "rc %s, peak %s MiB, util mean %s / p90 %s, %s s" % (p.get("rc"), pk, _r(p.get("util_mean")),
+                                                              _r(p.get("util_p90")), _r(p.get("duration_s"))))
     c = report.get("cancel", {})
     check("gpuq cancel", c.get("rc") == 5 and any("saved" in x for x in c.get("workload") or [])
           and not c.get("child_mb_after"), "rc %s after %s s, VRAM %s -> %s MiB" %
@@ -409,6 +413,9 @@ def verdicts(report, alloc_mb):
     gap = g.get("b_cuda_after_a_end_s")
     check("guard", g.get("rc") == [0, 0] and gap is not None and gap >= -0.5,
           "exit codes %s; second program got CUDA %s s after the first ended" % (g.get("rc"), gap))
+    gm = [j.get("peak_vram_mb") for j in g.get("jobs") or []]
+    check("guard VRAM", len(gm) == 2 and all(m and m >= 256 for m in gm),
+          "peak VRAM recorded for the two guarded programs: %s MiB (each held at least 256)" % gm)
     report["verdicts"] = v
     return v
 

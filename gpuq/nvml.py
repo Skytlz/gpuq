@@ -31,6 +31,7 @@ _THROTTLE_BITS = [
     (0x40, "hw-thermal"),
     (0x80, "hw-power-brake"),
 ]
+_BUSY_UTIL = 20  # % GPU-Util below which the power-cap reason is just power management of an idle GPU
 
 
 @dataclass
@@ -236,7 +237,12 @@ class _Nvml:
             lib, "nvmlDeviceGetCurrentClocksThrottleReasons", None
         )
         if fn is not None and fn(h, ctypes.byref(reasons)) == 0:
-            snap.throttle = [name for bit, name in _THROTTLE_BITS if reasons.value & bit]
+            names = [name for bit, name in _THROTTLE_BITS if reasons.value & bit]
+            if snap.util is not None and snap.util < _BUSY_UTIL:
+                # An idle GPU is kept at low clocks to save power, and laptop GPUs report that
+                # as the software power cap. It slows nothing down, so it isn't a warning.
+                names = [n for n in names if n != "sw-power-cap"]
+            snap.throttle = names
         snap.procs = self._processes(snap.proc_kind)
         if self.win_mem is not None:
             snap.procs = self._windows_memory(snap.procs, snap.proc_kind)
