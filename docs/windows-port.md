@@ -29,9 +29,17 @@ everything that needs no GPU:
 laptop) blocks unsigned code. It blocked pip's `torch.dll` (WinError 4551) and an
 unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
 `nvml.dll` and plain `.py` files (including `sitecustomize.py`) run fine. Consequences:
-- Every PE file gpuq ships (the executables, and the GTK, PyGObject and Python DLLs
-  and `.pyd` files in the bundle) must be signed. SignPath has to sign the whole tree,
-  not just the installer.
+- SignPath Foundation signs only "software artifacts built from their own source code".
+  Upstream binaries such as the GTK and PyGObject DLLs "must not be signed using your
+  subscription", though they "may be included in signed packages and installers"
+  ([terms](https://signpath.org/terms)). So gpuq signs its installer and its own
+  executables. python.org's Python DLL and `.pyd` files are already signed by the PSF.
+  The GTK stack stays unsigned, so with Smart App Control on, Windows blocks it and
+  the app can't start. The CLI and the guard are unaffected.
+- That matters less than it sounds: Smart App Control equally blocks PyTorch's unsigned
+  `torch.dll` (and other CUDA stacks' DLLs). A machine where gpuq has any work to do has
+  Smart App Control off already. SignPath reserves the right to require fully signed
+  packages later; if that happens, the app needs signed GTK binaries from upstream.
 - `gpuq doctor` reports when Smart App Control is on, because it can stop a user's
   CUDA stack from loading before gpuq is involved at all.
 - On the test laptop, PyTorch can't run unless the user turns Smart App Control off,
@@ -68,5 +76,5 @@ unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
 
 1. Platform layer and process control (this branch): the above, with the test suite passing on Windows CI.
 2. Hardware test on the laptop (the Windows Claude session): `tools/win_hwtest.py` runs real CUDA jobs (driver API, no PyTorch) through `gpuq run`, `gpuq profile`, `gpuq cancel` and the guard in a throwaway state directory, and measures what a snapshot costs.
-3. GUI on Windows: GTK 4 + libadwaita via gvsbuild (MSYS2 as fallback), Windows wording on the Policy page, detached job launch.
+3. GUI on Windows: GTK 4 + libadwaita via gvsbuild (MSYS2 as fallback), Windows wording on the Policy page, detached job launch. Status: the app runs on Windows CI with MSYS2's GTK 4.24 and libadwaita 1.10 (every page renders; screenshots are a CI artifact), and the whole test suite also passes under MSYS2's Python.
 4. Build: PyInstaller (one folder: `gpuq.exe` + `gpuq-gui.exe`) with the plain-source `gpuq` package and `pyhook` next to it, an Inno Setup per-user installer, SignPath signing, CI, release assets.
