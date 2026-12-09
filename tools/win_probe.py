@@ -46,7 +46,7 @@ import threading
 import time
 import traceback
 
-PROBE_VERSION = 1
+PROBE_VERSION = 2
 MIB = 1024 * 1024
 HERE = os.path.abspath(__file__)
 IS_WIN = os.name == "nt"
@@ -54,7 +54,6 @@ IS_WIN = os.name == "nt"
 CREATE_SUSPENDED = 0x00000004
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
-STATUS_CONTROL_C_EXIT = 0xC000013A
 NVIDIA_VENDOR = 0x10DE
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
@@ -602,8 +601,9 @@ class Child:
     """A child process that reports in JSON lines; reads them on a thread so waits can time out."""
 
     def __init__(self, cmd, stdin=True, **kw):
+        kw.setdefault("env", dict(os.environ, PYTHONIOENCODING="utf-8"))
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, **kw)
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
         self.pid, self.q, self.log, self.msgs = self.p.pid, queue.Queue(), [], []
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -708,7 +708,7 @@ def child_cuda():
             bufs, busy, n = [], False, 0
             while True:
                 try:
-                    cmd = cmds.get_nowait() if busy else cmds.get(timeout=0.2)
+                    cmd = cmds.get_nowait() if busy and bufs else cmds.get(timeout=0.2)
                 except queue.Empty:
                     cmd = None
                 if cmd:
@@ -875,14 +875,15 @@ def host_checks(w, tmp, report):
     def job_tree(terminate):
         job = w.new_job()
         p, ok, err, st = w.spawn_in_job(job, [sys.executable, HERE, "--child", "tree"], stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True)
+                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         gh = None
         try:
-            if not ok or st != 0:
-                raise OSError("assign %s (err %d), resume 0x%x" % (ok, err, st))
             lines = queue.Queue()
             threading.Thread(target=lambda: lines.put(p.stdout.readline()), daemon=True).start()
-            g = json.loads(lines.get(timeout=30))["grandchild"]
+            try:
+                g = json.loads(lines.get(timeout=30))["grandchild"]
+            except queue.Empty:
+                raise TimeoutError("no ready line from the child (assign %s, err %d, resume 0x%x)" % (ok, err, st))
             gh = w.open(g, w.QUERY_LIMITED | w.SYNCHRONIZE | 0x1)  # + PROCESS_TERMINATE for cleanup
             g_in = w.in_job(gh, job) if gh else None
             if terminate:
@@ -916,17 +917,21 @@ def host_checks(w, tmp, report):
     def breaks():
         venv_py = None
         vdir = os.path.join(tmp, "venv")
-        r = subprocess.run([sys.executable, "-m", "venv", "--without-pip", vdir], capture_output=True, text=True,
-                           timeout=120)
-        if r.returncode == 0 and os.path.exists(os.path.join(vdir, "Scripts", "python.exe")):
-            venv_py = os.path.join(vdir, "Scripts", "python.exe")
+        try:
+            r = subprocess.run([sys.executable, "-m", "venv", "--without-pip", vdir], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=120)
+            venv_err = r.stderr.strip()[-200:]
+            if r.returncode == 0 and os.path.exists(os.path.join(vdir, "Scripts", "python.exe")):
+                venv_py = os.path.join(vdir, "Scripts", "python.exe")
+        except Exception as e:
+            venv_err = repr(e)
         py = shutil.which("py")
         cases = [("break_handler", [sys.executable], True), ("break_no_handler", [sys.executable], False),
                  ("break_handler_venv", [venv_py] if venv_py else None, True),
                  ("break_handler_py_launcher", [py] if py else None, True)]
         for name, cmd, handler in cases:
             if cmd is None:
-                rec(name, None, "skipped: %s" % ("could not create a venv: %s" % r.stderr.strip()[-200:]
+                rec(name, None, "skipped: %s" % ("could not create a venv: %s" % venv_err
                                                  if "venv" in name else "no py launcher"))
                 continue
             spec = json.dumps({"cmd": cmd, "via": name, "handler": handler})
@@ -975,11 +980,11 @@ def host_checks(w, tmp, report):
         f = open(path, "a+b")
         f.seek(0)
         msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        held = subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True).stdout.strip()
+        held = subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
         f.seek(0)
         msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
         f.close()
-        free = subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True).stdout.strip()
+        free = subprocess.run([sys.executable, "-c", code, path], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
         rec("file_lock", held == "blocked" and free == "acquired",
             "other process while held: %s, after release: %s" % (held, free))
 
@@ -1022,19 +1027,16 @@ def find_pythons(extra):
     py = shutil.which("py")
     if py:
         try:
-            r = subprocess.run([py, "-0p"], capture_output=True, text=True, timeout=20)
+            r = subprocess.run([py, "-0p"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
             for line in r.stdout.splitlines():
                 m = re.search(r"([A-Za-z]:\\.*?\.exe)\s*$", line)
                 if m:
                     add(m.group(1), "py -0p")
         except Exception:
             pass
-    try:
-        r = subprocess.run(["where", "python"], capture_output=True, text=True, timeout=20)
-        for line in r.stdout.splitlines():
-            add(line.strip(), "where python")
-    except Exception:
-        pass
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d.strip('" '):
+            add(os.path.join(d.strip('" '), "python.exe"), "PATH")
     home = os.environ.get("USERPROFILE", "")
     roots = [os.path.join(b, n) for b in (home, os.environ.get("LOCALAPPDATA", ""),
                                           os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -1055,7 +1057,7 @@ def hook_checks(tmp, pythons):
     env["PYTHONPATH"] = os.pathsep.join([hook] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
     for py in pythons:
         try:
-            r = subprocess.run([py["path"], "-c", HOOK_CODE], capture_output=True, text=True, timeout=60, env=env)
+            r = subprocess.run([py["path"], "-c", HOOK_CODE], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
             info = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else {}
             py.update(info)
             py["ok"] = info.get("hook") == "loaded"
@@ -1136,7 +1138,7 @@ def gpu_section(report, nv, pdh, adapters):
                                                          "nvidia-smi.exe")
         if os.path.exists(smi):
             try:
-                gpu["nvidia_smi"] = subprocess.run([smi], capture_output=True, text=True, timeout=20).stdout[-6000:]
+                gpu["nvidia_smi"] = subprocess.run([smi], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20).stdout[-6000:]
             except Exception as e:
                 gpu["nvidia_smi"] = repr(e)
         c.send("busy 0")
@@ -1233,9 +1235,10 @@ def summarize(report):
                 _mb(p.get("shared_mb")), _mb(n.get("used_mb")), _mb(row.get("cuda_used_mb")),
                 proc.get("mem_mb", "absent") if n else "-", _engines(p.get("engines"))[:26],
                 _mb(n.get("proc_util")) + " (rc %s)" % n.get("proc_util_rc") if n else "-"))
-        base = rows[0].get("pdh", {}).get("dedicated_mb") if rows[0].get("pdh", {}).get("found") else None
+        ctx = next((r for r in rows if r["label"] == "context only"), {})
+        base = ctx.get("pdh", {}).get("dedicated_mb") if ctx.get("pdh", {}).get("found") else None
         errs = []
-        for row in rows[1:]:
+        for row in rows:
             p = row.get("pdh") or {}
             if base is not None and p.get("found") and row["label"].startswith(("busy", "idle")):
                 errs.append(p["dedicated_mb"] - base - row["alloc_mb"])
@@ -1244,9 +1247,10 @@ def summarize(report):
             L.append("  verdict: PDH dedicated = context %s MB + allocations, worst error %+d MB -> %s" % (
                 _mb(base), round(worst), "TRACKS" if abs(worst) <= max(64, 0.05 * max(r["alloc_mb"] for r in rows))
                 else "DOES NOT TRACK"))
-        luids = rows[-2].get("pdh_luids_of_pid") if len(rows) > 1 else None
+        work = [r for r in rows if r["label"].startswith(("busy", "idle"))]
+        luids = work[-1].get("pdh_luids_of_pid") if work else None
         L.append("  NVIDIA luid: DXGI %s | counters of the test process on %s" % (gpu.get("dxgi_nvidia_luid"), luids))
-        nproc = [r.get("nvml", {}).get("proc") for r in rows[1:-1]]
+        nproc = [r.get("nvml", {}).get("proc") for r in work]
         L.append("  NVML per-process VRAM for the test process: %s" % (
             ", ".join(str((x or {}).get("mem_mb", "absent")) for x in nproc) or "-"))
     t = gpu.get("torch")
@@ -1297,13 +1301,33 @@ def summarize(report):
 # --------------------------------------------------------------------------- redaction and main
 
 
+def gpu_pids(report):
+    gpu, pids = report.get("gpu", {}), set()
+    rows = list(gpu.get("cuda_steps", [])) + list((gpu.get("torch") or {}).get("busy", []))
+    if gpu.get("baseline"):
+        rows.append(gpu["baseline"])
+    for row in rows:
+        pids.update(str(d["pid"]) for d in row.get("pdh_top", []))
+        pids.update((row.get("nvml") or {}).get("procs", {}).keys())
+    return pids
+
+
 def redactor():
-    pairs = []
+    pairs, values = [], []
     for var, label in (("USERPROFILE", "%USERPROFILE%"), ("COMPUTERNAME", "<computer>")):
         v = os.environ.get(var)
         if v and len(v) >= 3:
-            pairs.append((re.compile(re.escape(v), re.I), label))
-            pairs.append((re.compile(re.escape(v.replace("\\", "/")), re.I), label))
+            values.append((v, label))
+            if var == "USERPROFILE":
+                try:
+                    buf = ctypes.create_unicode_buffer(1024)
+                    if ctypes.windll.kernel32.GetShortPathNameW(v, buf, 1024) and buf.value.lower() != v.lower():
+                        values.append((buf.value, label))
+                except Exception:
+                    pass
+    for v, label in values:
+        pairs.append((re.compile(re.escape(v), re.I), label))
+        pairs.append((re.compile(re.escape(v.replace("\\", "/")), re.I), label))
     user = os.environ.get("USERNAME")
     if user and len(user) >= 3:
         pairs.append((re.compile(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(user), re.I), "<user>"))
@@ -1378,6 +1402,13 @@ def main(argv=None):
     report = {"probe_version": PROBE_VERSION, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
               "section_errors": {}}
     tmp = tempfile.mkdtemp(prefix="gpuq-probe-")
+    try:
+        return _run(a, report, tmp, t0)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run(a, report, tmp, t0):
 
     def section(name, fn, *args):
         print("[%5.1fs] %s ..." % (time.time() - t0, name), flush=True)
@@ -1392,8 +1423,6 @@ def main(argv=None):
     w = section("win32", Win32)
     if w:
         section("process control", host_checks, w, tmp, report)
-        procs = section("process names", w.processes) or []
-        report["process_names"] = {str(p["pid"]): p["exe"] for p in procs}
 
     def pythons():
         found, skipped = find_pythons(a.python)
@@ -1429,8 +1458,11 @@ def main(argv=None):
             report["pdh_sample"] = pdh.sample(1.0)
         except Exception as e:
             report["section_errors"]["pdh_sample"] = repr(e)
-    if w:  # names for any process the GPU sections mention
-        report["process_names"] = {str(p["pid"]): p["exe"] for p in (w.processes() or [])}
+    if w:  # names of the processes the GPU sections mention, and no others
+        procs = section("process names", w.processes) or []
+        report["process_names"] = {str(p["pid"]): p["exe"] for p in procs if str(p["pid"]) in gpu_pids(report)}
+    if nv is not None:
+        nv.lib.nvmlShutdown()
     report["seconds"] = round(time.time() - t0, 1)
 
     red = redactor()
@@ -1453,7 +1485,6 @@ def main(argv=None):
         print(red(line))
     print("Saved: %s" % red(out))
     print("=" * 40 + " to here " + "=" * 47)
-    shutil.rmtree(tmp, ignore_errors=True)
     if a.ci:
         failed = [n for n, c in report.get("checks", {}).items() if c.get("ok") is False]
         me = next((p for p in report.get("pythons", []) if p.get("source") == "runs this probe"), {})
