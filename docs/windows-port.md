@@ -56,6 +56,7 @@ unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
 - The runner sets `GPUQ_BREAK_INTERRUPT=1`. The guard then makes Ctrl+Break act like Ctrl+C, so a training script's save-on-interrupt code runs. It does this with a console control handler that raises a real SIGINT. A Python-level SIGBREAK handler isn't enough: on Windows only SIGINT wakes the main thread from `time.sleep()`, which CI showed.
 - `gpuq cancel` (or the app) records a cancel request in the database. The job's `gpuq run` checks for it and stops the job as above. A job queued by the guard alone (no wrapper) is terminated, like SIGTERM on Linux.
 - A process waiting in the queue can be interrupted with Ctrl+C or Ctrl+Break.
+- Ctrl+Break needs a console shared with the job. If `gpuq run` has none (started detached by an app, or by `pythonw`), the job gets a hidden console of its own (no window). gpuq attaches to that console only while it sends Ctrl+Break. The job's output still reaches gpuq's stdout and stderr: gpuq passes them on explicitly, since a new console would otherwise take them.
 
 **Guard install**: `gpuq install` prepends the pyhook folder to the per-user `PYTHONPATH` in `HKCU\Environment`, then broadcasts `WM_SETTINGCHANGE`. `gpuq uninstall` removes it again. MSIX can't do this: it redirects registry writes.
 
@@ -66,6 +67,6 @@ unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
 ## Plan
 
 1. Platform layer and process control (this branch): the above, with the test suite passing on Windows CI.
-2. Hardware test on the laptop (the Windows Claude session): real CUDA jobs through `gpuq run`, the guard, cancel, and the counters' cost per snapshot.
+2. Hardware test on the laptop (the Windows Claude session): `tools/win_hwtest.py` runs real CUDA jobs (driver API, no PyTorch) through `gpuq run`, `gpuq profile`, `gpuq cancel` and the guard in a throwaway state directory, and measures what a snapshot costs.
 3. GUI on Windows: GTK 4 + libadwaita via gvsbuild (MSYS2 as fallback), Windows wording on the Policy page, detached job launch.
 4. Build: PyInstaller (one folder: `gpuq.exe` + `gpuq-gui.exe`) with the plain-source `gpuq` package and `pyhook` next to it, an Inno Setup per-user installer, SignPath signing, CI, release assets.
