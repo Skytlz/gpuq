@@ -2,9 +2,12 @@ name: windows
 
 # The Windows port (work in progress on the windows-port branch): the test suite, and the
 # hardware probe on a GPU-less runner (everything but its GPU parts).
+# A v* tag also builds the release files, signs them (once SignPath is set up, see
+# docs/signing.md) and adds them to the GitHub release that packages.yml creates.
 on:
   push:
     branches: [windows-port]
+    tags: ["v*"]
   workflow_dispatch:
 
 jobs:
@@ -90,10 +93,12 @@ jobs:
           path: shots/
 
   build:
-    # The Windows build: PyInstaller folder with gpuq.exe and gpuq-gui.exe (MSYS2 GTK stack),
-    # smoke-tested as built. Uploaded as an artifact; not signed yet.
+    # The Windows build: PyInstaller folder with gpuq.exe and gpuq-gui.exe (MSYS2 GTK stack)
+    # and its installer, smoke-tested as built. Unsigned; the sign job signs release builds.
     name: build (PyInstaller)
     runs-on: windows-latest
+    outputs:
+      unsigned-id: ${{ steps.unsigned.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
@@ -140,10 +145,160 @@ jobs:
           if (Test-Path $log) { "--- app.log"; Get-Content $log; if (Select-String -Path $log -Pattern "Traceback|Error" -Quiet) { throw "the app logged errors" } }
           & "$d\gpuq.exe" doctor; "doctor exit $LASTEXITCODE (gpuq is not installed here, so some checks fail)"
           exit 0
+      - name: Build the installer
+        shell: pwsh
+        run: pwsh packaging/windows/build_installer.ps1 -Dist dist\gpuq -Out dist\installer
+      - name: Install, then uninstall (as a user would, but silent)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item Env:MSYSTEM -ErrorAction SilentlyContinue
+          $env:GPUQ_HOME = Join-Path $env:RUNNER_TEMP "gpuqhome"
+          $env:GPUQ_FAKE_GPU = '{"total_mb": 12288, "used_mb": 1536}'
+          $setup = (Get-ChildItem dist\installer\*-setup.exe).FullName
+          $app = Join-Path $env:LOCALAPPDATA "Programs\gpuq"
+          function UserEnv($name) { [Environment]::GetEnvironmentVariable($name, "User") }
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=guard,path", "/LOG=$PWD\shots\install.log" -PassThru -Wait
+          if ($p.ExitCode) { throw "setup exit code $($p.ExitCode)" }
+          & "$app\gpuq.exe" --version; if ($LASTEXITCODE) { throw "installed gpuq.exe" }
+          "PYTHONPATH=$(UserEnv PYTHONPATH)"
+          if ((UserEnv PYTHONPATH) -notlike "*$app\pyhook*") { throw "the guard is not on PYTHONPATH" }
+          if ((UserEnv Path) -notlike "*$app*") { throw "gpuq is not on PATH" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\gpuq.lnk")) { throw "no Start menu entry" }
+          # A new Python started with the user's environment gets the guard.
+          $env:PYTHONPATH = UserEnv PYTHONPATH
+          python -c "import gpuq.guard as g, gpuq; assert g._INSTALLED, 'guard'; print('guard from', gpuq.__file__)"
+          if ($LASTEXITCODE) { throw "guard" }
+          Remove-Item Env:PYTHONPATH
+          # Setup refuses to replace files while a gpuq program runs (a job, here).
+          $hold = Start-Process "$app\gpuq.exe" -ArgumentList "run", "--name", "hold", "--vram", "1G", "--", "python", "-c", "import time; time.sleep(60)" -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru -Wait
+          "setup while gpuq runs: exit code $($p.ExitCode)"
+          Stop-Process -Id $hold.Id -Force; $hold.WaitForExit(10000) | Out-Null
+          if ($p.ExitCode -eq 0) { throw "setup ran while gpuq was running" }
+          # Uninstall. The uninstaller re-launches itself from a temporary copy and returns at once.
+          Start-Process "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          for ($i = 0; $i -lt 90 -and (Test-Path "$app\gpuq.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$app\gpuq.exe") { throw "uninstall left gpuq.exe behind" }
+          if ((UserEnv PYTHONPATH) -like "*gpuq*") { throw "uninstall left PYTHONPATH: $(UserEnv PYTHONPATH)" }
+          if ((UserEnv Path) -like "*gpuq*") { throw "uninstall left Path: $(UserEnv Path)" }
+          if (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\gpuq.lnk") { throw "uninstall left the Start menu entry" }
+          if (Test-Path $app) { "left in ${app}:"; Get-ChildItem -Recurse $app | Select-Object -ExpandProperty FullName }
+          "installed and uninstalled cleanly"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: gpuq-windows-build
           path: |
             dist/gpuq
+            dist/installer
             shots/
+      # What the signing service signs: the folder alone (it signs gpuq.exe and gpuq-gui.exe).
+      - uses: actions/upload-artifact@v4
+        id: unsigned
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: gpuq-windows-unsigned
+          path: dist/gpuq
+
+  sign:
+    # Release builds, signed by SignPath Foundation: the two programs, then the installer
+    # built from them. Each signing request waits for a maintainer's approval on SignPath.
+    # Runs once the repository has the variable SIGNPATH_ORGANIZATION_ID and the secret
+    # SIGNPATH_API_TOKEN (docs/signing.md); until then releases get the unsigned build.
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path gpuq\__init__.py -Pattern '^__version__ = "(.+)"$').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Sign gpuq.exe and gpuq-gui.exe
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b  # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'gpu-queue' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: program
+          github-artifact-id: ${{ needs.build.outputs.unsigned-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 18000
+          output-artifact-directory: signed/gpuq
+      - name: Build the installer from the signed programs
+        shell: pwsh
+        run: pwsh packaging/windows/build_installer.ps1 -Dist signed\gpuq -Out signed\unsigned-installer
+      - uses: actions/upload-artifact@v4
+        id: setup
+        with:
+          name: gpuq-windows-setup-unsigned
+          path: signed/unsigned-installer
+      - name: Sign the installer
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b  # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'gpu-queue' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.version.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 18000
+          output-artifact-directory: signed/installer
+      - name: Check the signatures
+        shell: pwsh
+        run: |
+          foreach ($f in (Get-ChildItem signed\gpuq\gpuq.exe, signed\gpuq\gpuq-gui.exe, signed\installer\*.exe)) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            "$($f.Name): $($s.Status) $($s.SignerCertificate.Subject)"
+            if ($s.Status -ne "Valid") { throw "$($f.Name) is not signed" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpuq-windows-signed
+          path: |
+            signed/gpuq
+            signed/installer
+
+  publish:
+    # Adds the Windows files to the release: signed if the sign job ran, else as built.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success'
+      && (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    needs: [build, sign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.sign.result == 'success' && 'gpuq-windows-signed' || 'gpuq-windows-build' }}
+          path: in
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tag=$GITHUB_REF_NAME; v=${tag#v}
+          ls -R in | head -20
+          mkdir out
+          # Named after the tag, like the Linux packages.
+          setup=$(ls in/installer/*-setup.exe in/dist/installer/*-setup.exe 2>/dev/null | head -1)
+          cp "$setup" "out/gpuq-$v-windows-x64-setup.exe"
+          folder=$(ls -d in/gpuq in/dist/gpuq 2>/dev/null | head -1)
+          (cd "$(dirname "$folder")" && zip -qr9 "$OLDPWD/out/gpuq-$v-windows-x64.zip" gpuq)
+          ls -la out
+          # packages.yml creates the release; wait for it.
+          for i in $(seq 1 60); do gh release view "$tag" >/dev/null 2>&1 && break; sleep 30; done
+          gh release upload "$tag" out/* --clobber

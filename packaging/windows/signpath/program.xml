@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "program": signs gpuq.exe and gpuq-gui.exe in the
+     PyInstaller folder (the artifact gpuq-windows-unsigned, a ZIP of dist/gpuq). Only these
+     two programs are built from this project's source; the Python runtime, GTK and the other
+     libraries in the folder come from upstream projects and stay as they are. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="gpuq.exe" product-name="gpuq" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="gpuq-gui.exe" product-name="gpuq" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

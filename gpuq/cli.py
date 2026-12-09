@@ -435,7 +435,7 @@ def cmd_install(a, _cmd) -> int:
         if not a.no_shell:
             _win_pythonpath(True)
             print("updated  per-user PYTHONPATH (HKCU\\Environment), %s first" % PYHOOK)
-        if FROZEN:
+        if FROZEN and not a.no_path:
             _win_env_list("Path", REPO, True, first=False)
             print("updated  per-user PATH: added %s" % REPO)
         config.ensure_home()
@@ -641,7 +641,8 @@ def build_parser() -> argparse.ArgumentParser:
     cf.set_defaults(fn=cmd_config)
 
     i = sub.add_parser("install", help="put gpuq on PATH and enable the CUDA guard for all Python programs")
-    i.add_argument("--no-shell", action="store_true", help="do not touch ~/.bashrc")
+    i.add_argument("--no-shell", action="store_true", help="do not touch ~/.bashrc (Windows: the per-user PYTHONPATH)")
+    i.add_argument("--no-path", action="store_true", help="Windows build: do not add gpuq's folder to the per-user PATH")
     i.add_argument("--no-session", action="store_true", help="do not write ~/.config/environment.d/60-gpuq.conf")
     i.add_argument("--no-desktop", action="store_true", help="do not add the GPU Queue app to the app grid")
     i.set_defaults(fn=cmd_install)

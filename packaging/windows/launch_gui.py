@@ -2,6 +2,11 @@
 import os
 import sys
 
+if os.name == "nt":  # while this exists, the installer asks to close gpuq first (AppMutex in gpuq.iss)
+    import ctypes
+
+    _RUNNING = ctypes.WinDLL("kernel32").CreateMutexW(None, False, "gpuq.Running")
+
 if sys.stderr is None:  # a windowed program has nowhere to print errors: keep them in a log
     from gpuq import config
 
