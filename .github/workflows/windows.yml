@@ -20,8 +20,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Cancel diagnostic (temporary)
-        run: python tools/diag_cancel.py
       # No GPU: the suite uses a fake GPU and a fake torch, as on Linux.
       - run: python -m unittest discover -s tests -v
 
