@@ -14,6 +14,11 @@ if sys.stderr is None:  # a windowed program has nowhere to print errors: keep t
     os.makedirs(logs, exist_ok=True)
     sys.stdout = sys.stderr = open(os.path.join(logs, "app.log"), "a", buffering=1, encoding="utf-8")
 
+if sys.argv[1:] == ["--resume-at-login"]:  # the login entry (gpuq config start_at_login=true)
+    from gpuq.cli import main as cli_main  # noqa: E402
+
+    sys.exit(cli_main(["resume", "--login"]))
+
 from gpuq.gui.app import main  # noqa: E402
 
 sys.exit(main())

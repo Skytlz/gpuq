@@ -99,6 +99,15 @@ def _render_status(st: dict) -> str:
     L.append("policy: headroom %s, util cap %d%%, max %d jobs, no new co-runners >= %s°C, backfill %s"
              % (fmt_mb(pol["headroom_mb"]), pol["util_cap"], pol["max_running"], pol["max_temp_c"],
                 "on" if pol["backfill"] else "off"))
+    qs = st.get("queue") or {}
+    if qs.get("paused"):
+        why = ("after the computer restarted" if qs.get("reason") == "restart"
+               else "since %s" % time.strftime("%H:%M", time.localtime(qs["since"])) if qs.get("since") else "")
+        L.append("QUEUE PAUSED %s: running jobs finish, nothing new starts. `gpuq resume` starts it." % why)
+    if qs.get("parked"):
+        L.append("%d waiting job%s lost %s gpuq process (shutdown, logout, closed terminal): `gpuq resume` restarts %s."
+                 % (qs["parked"], "" if qs["parked"] == 1 else "s", "its" if qs["parked"] == 1 else "their",
+                    "it" if qs["parked"] == 1 else "them"))
     L.append("")
     L.append("RUNNING (%d)" % len(st["running"]))
     if st["running"]:
@@ -118,6 +127,10 @@ def _render_status(st: dict) -> str:
         for w in st["waiting"]:
             es = w.get("est_start")
             eta = "unknown" if es is None else ("now" if es - now < 5 else "~" + fmt_dur(es - now))
+            if w.get("parked_ts"):
+                eta = "parked"
+            elif qs.get("paused"):
+                eta = "paused"
             L.append("  %-3d %-5d %-22.22s %-7s %-5s %-8s %-4d %-9s %-10s %s" % (
                 w["position"], w["id"], w["name"] or "", "EXCL" if w["exclusive"] else fmt_mb(w["vram_mb"]),
                 "%d%%" % w["util"], fmt_dur(w["time_s"]), w["priority"], fmt_dur(now - w["submit_ts"]),
@@ -203,6 +216,24 @@ def cmd_move(a, _cmd) -> int:
     return 0
 
 
+def cmd_pause(a, _cmd) -> int:
+    q = Queue()
+    if q.pause("user"):
+        print("queue paused: running jobs finish, waiting jobs stay in line and nothing new starts. "
+              "`gpuq resume` starts it again.")
+    else:
+        print("the queue was already paused (`gpuq resume` starts it)")
+    return 0
+
+
+def cmd_resume(a, _cmd) -> int:
+    from .runner import resume_queue
+
+    for line in resume_queue(Queue(), at_login=a.login):
+        print(line)
+    return 0
+
+
 def cmd_start(a, _cmd) -> int:
     q = Queue()
     rc = 0
@@ -221,6 +252,7 @@ def cmd_start(a, _cmd) -> int:
 
 def cmd_config(a, _cmd) -> int:
     cfg = config.load()
+    before = cfg.get("start_at_login")
     if a.assignments:
         for kv in a.assignments:
             if "=" not in kv:
@@ -231,6 +263,8 @@ def cmd_config(a, _cmd) -> int:
             except KeyError:
                 raise SystemExit("gpuq config: unknown key %r (known: %s)" % (k, ", ".join(config.DEFAULTS)))
         config.save(cfg)
+        if cfg.get("start_at_login") != before:
+            print(set_autostart(bool(cfg["start_at_login"])))
     for k in config.DEFAULTS:
         print("%-16s %s%s" % (k, json.dumps(cfg[k]), "" if cfg[k] == config.DEFAULTS[k] else "   (default %s)" % json.dumps(config.DEFAULTS[k])))
     print("\nfile: %s" % config.config_path())
@@ -270,6 +304,74 @@ def _desktop_paths():
     data = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     return (os.path.join(data, "applications", DESKTOP_ID + ".desktop"),
             os.path.join(data, "icons", "hicolor", "scalable", "apps", DESKTOP_ID + ".svg"))
+
+
+AUTOSTART_ID = "io.gpuq.Resume"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _autostart_path() -> str:
+    cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(cfg, "autostart", AUTOSTART_ID + ".desktop")
+
+
+def _autostart_command() -> str:
+    if os.name == "nt":
+        if FROZEN:  # the windowed exe: no console window at login
+            return '"%s" --resume-at-login' % os.path.join(REPO, "gpuq-gui.exe")
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        return '"%s" "%s" resume --login' % (pyw if os.path.exists(pyw) else sys.executable, BIN)
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    return '"%s" "%s" resume --login' % (py, BIN)
+
+
+def autostart_enabled() -> bool:
+    if os.name == "nt":
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, os.environ.get("GPUQ_RUN_KEY") or RUN_KEY) as k:
+                winreg.QueryValueEx(k, "gpuq")
+            return True
+        except OSError:
+            return False
+    return os.path.exists(_autostart_path())
+
+
+def set_autostart(enabled: bool) -> str:
+    """Add (or remove) the login entry that runs `gpuq resume --login`, which starts the
+    jobs a restart left waiting (only while the start_at_login setting is on)."""
+    if os.name == "nt":
+        import winreg
+
+        key = os.environ.get("GPUQ_RUN_KEY") or RUN_KEY  # tests use a scratch key
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, "gpuq", 0, winreg.REG_SZ, _autostart_command())
+                return "added    gpuq to the programs Windows starts at login (HKCU\\%s)" % key
+            try:
+                winreg.DeleteValue(k, "gpuq")
+                return "removed  gpuq from the programs Windows starts at login"
+            except OSError:
+                return "unchanged: gpuq was not started at login"
+    path = _autostart_path()
+    if enabled:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=GPU Queue: start waiting jobs\n"
+                    "Comment=Starts the GPU jobs that were waiting when the computer shut down\n"
+                    "Exec=%s\n"
+                    "Icon=%s\n"
+                    "Terminal=false\n"
+                    "NoDisplay=true\n"
+                    "X-GNOME-Autostart-enabled=true\n" % (_autostart_command(), DESKTOP_ID))
+        return "wrote    %s (starts the queue's waiting jobs at login)" % path
+    if os.path.exists(path):
+        os.unlink(path)
+        return "removed  %s" % path
+    return "unchanged: no login entry"
 
 
 def _desktop_entry() -> str:
@@ -438,6 +540,8 @@ def cmd_install(a, _cmd) -> int:
         if FROZEN and not a.no_path:
             _win_env_list("Path", REPO, True, first=False)
             print("updated  per-user PATH: added %s" % REPO)
+        if config.load().get("start_at_login"):
+            print(set_autostart(True))  # its command line points at this install
         config.ensure_home()
         if not os.path.exists(config.config_path()):
             config.save(config.load())
@@ -470,6 +574,8 @@ def cmd_install(a, _cmd) -> int:
         print("wrote    %s (applies to GUI-launched apps after the next login)" % envd)
     if not a.no_desktop and not system:
         install_desktop()
+    if config.load().get("start_at_login"):
+        print(set_autostart(True))  # its command line points at this install
     config.ensure_home()
     if not os.path.exists(config.config_path()):
         config.save(config.load())
@@ -484,6 +590,8 @@ def cmd_uninstall(a, _cmd) -> int:
         if FROZEN:
             _win_env_list("Path", REPO, False)
             print("cleaned  per-user PATH")
+        if autostart_enabled():
+            print(set_autostart(False))
         print("Queue state in %s was kept." % config.home())
         return 0
     link, bashrc, envd = _paths()
@@ -503,6 +611,8 @@ def cmd_uninstall(a, _cmd) -> int:
         if os.path.exists(path):
             os.unlink(path)
             print("removed  %s" % path)
+    if autostart_enabled():
+        print(set_autostart(False))
     print("Queue state in %s was kept." % config.home())
     return 0
 
@@ -636,6 +746,18 @@ def build_parser() -> argparse.ArgumentParser:
     sn.add_argument("ids", type=int, nargs="+")
     sn.set_defaults(fn=cmd_start)
 
+    pz = sub.add_parser("pause", help="pause the queue: running jobs finish, nothing new starts",
+                        description="Pause the whole queue. Running jobs carry on; waiting jobs keep their place "
+                                    "and none starts until `gpuq resume`. `gpuq start ID` still starts one.")
+    pz.set_defaults(fn=cmd_pause)
+    rs = sub.add_parser("resume", help="start the queue again, and restart jobs left waiting by a shutdown",
+                        description="Start the queue. Jobs whose gpuq process ended while they waited (a shutdown, "
+                                    "a logout, a closed terminal) are restarted first, in the background, with "
+                                    "their output in a log file; each keeps its place in the queue.")
+    rs.add_argument("--login", action="store_true",
+                    help="as run at login: act only if start_at_login is on and you didn't pause the queue")
+    rs.set_defaults(fn=cmd_resume)
+
     cf = sub.add_parser("config", help="show or set policy, e.g. gpuq config headroom_mb=768")
     cf.add_argument("assignments", nargs="*", metavar="KEY=VALUE")
     cf.set_defaults(fn=cmd_config)
@@ -696,6 +818,10 @@ def _match_pipe_encoding() -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     _match_pipe_encoding()
+    if argv[:1] == ["_hold"] and len(argv) == 2:  # internal: a background gpuq restarting a parked job
+        from .runner import hold_job
+
+        return hold_job(int(argv[1]))
     if argv[:1] == ["gui"]:  # everything after `gui` belongs to the app's own parser
         return int(cmd_gui(argparse.Namespace(gui_args=argv[1:]), []) or 0)
     opts, cmd = _split_cmd(argv)

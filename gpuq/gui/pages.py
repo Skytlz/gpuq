@@ -334,8 +334,13 @@ class QueuePage(Gtk.Box):
         self.g_waiting = Adw.PreferencesGroup(
             title="Waiting", description="In the order they will be considered. Use a job's menu to move it or start it now.")
         self.n_waiting = 0
+        self.paused = False
         box.append(self.g_running)
         box.append(self.g_waiting)
+        # Says when the queue is paused, or holds jobs a shutdown left behind.
+        self.banner = Adw.Banner()
+        self.banner.connect("button-clicked", lambda *_: self.window.start_queue())
+        self.append(self.banner)
         self.rows_running = KeyedRows(self.g_running, lambda j: self._make_job(j, True), self._update_job,
                                       lambda j: j["id"], "Nothing is running")
         self.rows_waiting = KeyedRows(self.g_waiting, lambda j: self._make_job(j, False), self._update_job,
@@ -423,8 +428,14 @@ class QueuePage(Gtk.Box):
             sub = "job %d · %s · %d%% · %s · waiting %s%s" % (j["id"], est, j["util"], dur(j["time_s"]),
                                                               dur(now - j["submit_ts"]), who)
             es = j.get("est_start")
-            set_text(row.progress, "start time unknown" if es is None else
-                     ("next up" if es - now < 5 else "starts in ~%s" % dur(es - now)))
+            if j.get("parked_ts"):
+                text = "waits for Start"  # its gpuq process ended: Start restarts it
+            elif self.paused:
+                text = "queue paused"
+            else:
+                text = "start time unknown" if es is None else ("next up" if es - now < 5 else "starts in ~%s" % dur(es - now))
+            set_text(row.progress, text)
+            row.actions["start"].set_enabled(not j.get("parked_ts"))
             pos = j.get("position") or 0
             set_text(row.pos, str(pos or ""))
             for name, ok in (("top", pos > 1), ("up", pos > 1), ("down", 0 < pos < self.n_waiting),
@@ -474,6 +485,24 @@ class QueuePage(Gtk.Box):
                          % (g["temp_c"], hold))
         set_text(self.cap_note, " ".join(notes))
         self.cap_note.set_visible(bool(notes))
+        qs = st.get("queue") or {}
+        self.paused = bool(qs.get("paused"))
+        parked = qs.get("parked") or 0
+        held = ("%d waiting job%s lost %s gpuq process: Start restarts %s"
+                % (parked, "" if parked == 1 else "s", "its" if parked == 1 else "their", "it" if parked == 1 else "them"))
+        if self.paused and qs.get("reason") == "restart":
+            title = "The computer restarted, so the queue is paused" + (". " + held if parked else "")
+        elif self.paused:
+            title = ("Queue paused. " + held) if parked else \
+                "Queue paused: running jobs finish, and nothing new starts until you start it"
+        elif parked:
+            title = held[:1].upper() + held[1:]
+        else:
+            title = ""
+        if title and self.banner.get_title() != title:
+            self.banner.set_title(title)
+            self.banner.set_button_label("Start" if self.paused else "Restart")
+        self.banner.set_revealed(bool(title))
         for i, w in enumerate(waiting):
             w["position"] = i + 1
         self.n_waiting = len(waiting)
@@ -802,6 +831,17 @@ class PolicyPage(Gtk.Box):
         reset.add_suffix(rb)
         g.add(reset)
 
+        boot = Adw.PreferencesGroup(
+            title="Shutdown and restart",
+            description="Jobs waiting when the computer shuts down stay in the queue. Jobs that were running are "
+                        "marked interrupted and not run again.")
+        page.add(boot)
+        sl = Adw.SwitchRow(title="Start waiting jobs when I log in",
+                           subtitle="Off: after a restart the queue stays paused until you press Start")
+        sl.connect("notify::active", self._changed)
+        boot.add(sl)
+        self.rows["start_at_login"] = sl
+
         self.health = Adw.PreferencesGroup(title="Installation",
                                            description="What makes every CUDA program go through the queue.")
         page.add(self.health)
@@ -849,16 +889,28 @@ class PolicyPage(Gtk.Box):
                 cfg[key] = row.get_active()
             else:
                 cfg[key] = [x.strip() for x in row.get_text().split(",") if x.strip()]
+        before = bool(config.load().get("start_at_login"))
         try:
             config.save(cfg)
+            self._sync_autostart(before, bool(cfg["start_at_login"]))
             self.window.toast("Policy saved. It applies to every gpuq client.")
         except OSError as e:
             self.window.toast("Could not save policy: %s" % e)
         return False
 
+    @staticmethod
+    def _sync_autostart(before: bool, now: bool) -> None:
+        """Add or remove the login entry that starts the queue after a restart."""
+        from ..cli import autostart_enabled, set_autostart
+
+        if now != before or now != autostart_enabled():
+            set_autostart(now)
+
     def _restore(self) -> None:
         try:
+            before = bool(config.load().get("start_at_login"))
             config.save(dict(config.DEFAULTS))
+            self._sync_autostart(before, bool(config.DEFAULTS["start_at_login"]))
         except OSError as e:
             self.window.toast("Could not save policy: %s" % e)
             return

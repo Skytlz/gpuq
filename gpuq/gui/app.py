@@ -65,6 +65,11 @@ class MainWindow(Adw.ApplicationWindow):
         header.set_title_widget(switcher)
         add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Queue a Job… (Ctrl+N)", action_name="win.new-job")
         header.pack_start(add)
+        # Pause or start the whole queue: running jobs always carry on.
+        self.pause_btn = Gtk.Button(icon_name="media-playback-pause-symbolic", tooltip_text="Pause the Queue")
+        self.pause_btn.connect("clicked", lambda *_: self.toggle_queue())
+        self.pause_btn.set_sensitive(False)  # until the first snapshot says which it is
+        header.pack_start(self.pause_btn)
         menu = Gio.Menu()
         section = Gio.Menu()
         section.append("Refresh", "win.refresh")
@@ -130,6 +135,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.profiles = snap.profiles
         self.monitor.update(st)
         self.queue.update(st)
+        self._update_pause_button(st)
         self.log.update(snap.history)
         self.profiles_page.update(snap.profiles)
         if self.snapshots % 10 == 1:
@@ -169,7 +175,8 @@ class MainWindow(Adw.ApplicationWindow):
             if r is None or r["state"] == "cancelled":
                 continue
             runtime = (r["end_ts"] - r["start_ts"]) if r["end_ts"] and r["start_ts"] else None
-            title = {"done": "Job finished", "failed": "Job failed", "lost": "Job lost"}.get(r["state"], "Job ended")
+            title = {"done": "Job finished", "failed": "Job failed", "lost": "Job lost",
+                     "interrupted": "Job interrupted"}.get(r["state"], "Job ended")
             body = "%s ran %s · peak %s" % (r["name"] or "job %d" % jid, dur(runtime), gb(r["peak_vram_mb"] or None))
             if r["state"] == "failed" and r["exit_code"] is not None:
                 body += " · exit %d" % r["exit_code"]
@@ -248,6 +255,54 @@ class MainWindow(Adw.ApplicationWindow):
 
         d.connect("response", on_response)
         d.present(self)
+
+    def _update_pause_button(self, st: dict) -> None:
+        paused = bool((st.get("queue") or {}).get("paused"))
+        icon, tip = (("media-playback-start-symbolic", "Start the Queue") if paused
+                     else ("media-playback-pause-symbolic", "Pause the Queue"))
+        if self.pause_btn.get_icon_name() != icon:
+            self.pause_btn.set_icon_name(icon)
+            self.pause_btn.set_tooltip_text(tip)
+        if paused:
+            self.pause_btn.add_css_class("suggested-action")
+        else:
+            self.pause_btn.remove_css_class("suggested-action")
+        self.pause_btn.set_sensitive(True)
+
+    def toggle_queue(self) -> None:
+        qs = (getattr(self, "last_status", None) or {}).get("queue") or {}
+        if qs.get("paused"):
+            self.start_queue()
+        else:
+            self.pause_queue()
+
+    def pause_queue(self) -> None:
+        def done(_res, err):
+            if err:
+                self.toast("Could not pause the queue: %s" % err)
+            else:
+                self.toast("Queue paused. Running jobs finish; waiting jobs keep their place.")
+            self.poller.refresh_now()
+
+        self.pause_btn.set_sensitive(False)
+        self.poller.call(lambda q: q.pause("user"), done)
+
+    def start_queue(self) -> None:
+        """Start the queue, restarting first the jobs a shutdown or a closed terminal left
+        without a gpuq process (`gpuq resume`)."""
+        from ..runner import resume_queue
+
+        def done(res, err):
+            if err:
+                self.toast("Could not start the queue: %s" % err)
+            else:
+                restarted = sum(1 for line in res if " restarted" in line)
+                self.toast("Queue started" + (": %d job%s restarted in the background" % (
+                    restarted, "" if restarted == 1 else "s") if restarted else ""))
+            self.poller.refresh_now()
+
+        self.pause_btn.set_sensitive(False)
+        self.poller.call(lambda q: resume_queue(q), done)
 
     def move_job(self, job: dict, where: str) -> None:
         jid = job["id"]

@@ -18,8 +18,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Set
 
-from . import procs
-from .client import SAMPLE_EVERY_S, Queue, QueueError, log
+from . import config, procs
+from .client import SAMPLE_EVERY_S, Queue, QueueError, drop_spec, load_spec, log, save_spec
 from .nvml import Probe
 from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
 
@@ -234,30 +234,165 @@ class _Interrupted(Exception):
         self.sig = sig
 
 
-def _wait_for_slot(q: Queue, jid: int, timeout: Optional[float]) -> str:
-    """Block until admitted; SIGINT/SIGTERM/SIGHUP while waiting cancel the job."""
+_HANGUP = 2 if IS_WIN else int(signal.SIGHUP)  # Windows: CTRL_CLOSE_EVENT, the console closed
+_CANCEL_SIGNALS = (signal.SIGINT, signal.SIGBREAK) if IS_WIN else (signal.SIGINT,)
+
+
+def _wait_for_slot(q: Queue, jid: int, timeout: Optional[float], background: bool = False) -> str:
+    """Block until admitted. Returns the job's state, or what stopped the wait:
+
+    - Ctrl+C (SIGINT, Windows Ctrl+Break) cancels the job: "signal:N";
+    - a closed terminal (SIGHUP, Windows: the console closed) hands the job to a
+      background gpuq that keeps its place, with output to a log: "handed:N";
+    - SIGTERM (shutdown, logout, a kill; Windows: log-off, shutdown) parks it: it keeps
+      its place and `gpuq resume` restarts it: "parked:N". A ``background`` holder parks
+      on a closed terminal too.
+    """
 
     def raise_interrupt(sig, _frame):
         raise _Interrupted(sig)
 
     old = {s: signal.signal(s, raise_interrupt) for s in _stop_signals()}
+    undo_session = None
+    if IS_WIN:
+        # Runs on another thread, and Windows ends the process right after: act there.
+        def session_end(event):
+            _leave_queue(Queue(), jid, event, background, logoff=event != winapi.CTRL_CLOSE_EVENT)
+
+        undo_session = winapi.on_session_end(session_end)
     t0 = time.time()
     try:
         def on_wait(pos, nrun, waited):
-            log("job %d waiting: position %d in queue, %d running, waited %s  (see `gpuq status`)"
-                % (jid, pos, nrun, fmt_dur(waited)))
+            paused = " (the queue is paused: `gpuq resume` starts it)" if q.queue_state()["paused"] else ""
+            log("job %d waiting: position %d in queue, %d running, waited %s%s  (see `gpuq status`)"
+                % (jid, pos, nrun, fmt_dur(waited), paused))
 
         state = q.wait_admitted(jid, on_wait=on_wait, timeout=timeout)
     except _Interrupted as e:
-        q.cancel(jid, reason="interrupted while waiting")
-        log("job %d cancelled while waiting" % jid)
-        return "signal:%d" % e.sig
+        if e.sig in _CANCEL_SIGNALS:  # Ctrl+C: the user means it
+            q.cancel(jid, reason="interrupted while waiting")
+            log("job %d cancelled while waiting" % jid)
+            return "signal:%d" % e.sig
+        return _leave_queue(q, jid, e.sig, background)
     finally:
         for s, h in old.items():
             signal.signal(s, h)
+        if undo_session is not None:
+            undo_session()
     if state == "running" and time.time() - t0 > 2:
         log("job %d admitted after %s" % (jid, fmt_dur(time.time() - t0)))
     return state
+
+
+def _leave_queue(q: Queue, jid: int, sig: int, background: bool, logoff: bool = False) -> str:
+    """This process stops holding waiting job ``jid``: park it, and after a closed terminal
+    start a background gpuq that takes it over. ``logoff``: Windows is logging off or
+    shutting down; pause the queue so the job keeps its place (Windows' Fast Startup keeps
+    the boot time, so the restart check after the next boot can't tell)."""
+    if not q.park(jid, os.getpid()):
+        return "signal:%d" % sig  # no longer waiting, or not ours
+    if logoff:
+        q.pause("restart")
+    if sig == _HANGUP and not background:
+        path = relaunch(q, jid)
+        if path:
+            log("job %d continues in the background: output goes to %s" % (jid, path))
+            return "handed:%d" % sig
+    log("job %d parked: it keeps its place in the queue, and `gpuq resume` (Start in the app) restarts it" % jid)
+    return "parked:%d" % sig
+
+
+def relaunch(q: Queue, jid: int) -> Optional[str]:
+    """Start a background gpuq that takes over parked job ``jid``: it waits for its turn
+    and then runs the saved command in its saved folder and environment, with output to
+    the job's log. Returns the log's path, or None if nothing was saved for the job."""
+    from .cli import background_popen_kwargs, gpuq_argv
+
+    spec = load_spec(jid)
+    if spec is None:
+        return None
+    path = spec.get("log_path") or os.path.join(config.home(), "logs", "job-%d.log" % jid)
+    if spec.get("log_path") != path:
+        spec["log_path"] = path
+        save_spec(jid, spec)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with q.db.tx() as c:
+        c.execute("UPDATE jobs SET log_path=? WHERE id=?", (path, jid))
+    env = dict(spec.get("env") or os.environ)
+    cwd = spec.get("cwd") if os.path.isdir(spec.get("cwd") or "") else None
+    with open(path, "ab") as out:
+        subprocess.Popen(gpuq_argv() + ["_hold", str(jid)], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         stdout=out, stderr=subprocess.STDOUT, **background_popen_kwargs())
+    return path
+
+
+def resume_queue(q: Queue, at_login: bool = False) -> List[str]:
+    """``gpuq resume``: restart the parked jobs (each keeps its place in the queue), then
+    start the queue. ``at_login`` (the autostart entry): only if ``start_at_login`` is on,
+    and never when you paused the queue yourself. Returns what happened, line by line."""
+    q.schedule_pass()  # notices a restart: parks the jobs left without a process, pauses
+    st = q.queue_state()
+    if at_login:
+        if not q.cfg.get("start_at_login"):
+            return []
+        if st["paused"] and st["reason"] == "user":
+            return ["the queue was paused by you: it stays paused"]
+    lines, started = [], []
+    for jid in q.parked_ids():
+        path = relaunch(q, jid)
+        if path:
+            started.append(jid)
+            lines.append("job %d restarted: output goes to %s" % (jid, path))
+        else:
+            q.cancel(jid, reason="could not restart it: nothing was saved for it")
+            lines.append("job %d cancelled: nothing was saved to restart it with" % jid)
+    # Let the new gpuq processes take their jobs over first, so jobs behind them can't
+    # overtake them the moment the queue starts.
+    deadline = time.time() + 15
+    while started and time.time() < deadline and set(q.parked_ids()) & set(started):
+        time.sleep(0.2)
+    lines.append("queue started" if q.unpause() else "the queue was already running")
+    try:
+        q.schedule_pass()
+    except sqlite3.OperationalError:
+        pass
+    return lines
+
+
+def hold_job(jid: int) -> int:
+    """``gpuq _hold ID``: take over parked job ``jid``, wait for its turn, run it."""
+    q = Queue()
+    spec = load_spec(jid)
+    if spec is None:
+        log("job %d: nothing was saved to restart it with" % jid)
+        return 2
+    if not q.claim(jid, os.getpid()):
+        log("job %d is not waiting to be restarted (another gpuq took it over, or it ended)" % jid)
+        return 0
+    row = q.db.job(jid)
+    log("job %d (%s) restarted: waiting for its turn" % (jid, row["name"] or jid))
+    try:
+        os.chdir(spec.get("cwd") or ".")
+    except OSError as e:
+        q.cancel(jid, reason="could not restart it: its folder is gone (%s)" % e)
+        log("job %d cancelled: %s" % (jid, e))
+        return 1
+    est = Estimate(vram_mb=row["vram_mb"], util=row["util"], time_s=row["time_s"], exclusive=bool(row["exclusive"]),
+                   source="saved")
+    state = _wait_for_slot(q, jid, None, background=True)
+    if state != "running":
+        if not state.startswith(("parked", "handed")):
+            log("job %d not started (%s)" % (jid, state))
+        return _waited_exit(state)
+    drop_spec(jid)
+    return _run_admitted(q, jid, list(spec["argv"]), dict(spec.get("env") or os.environ), est,
+                         bool(spec.get("hard_limit")), spec.get("log_path"))
+
+
+def _waited_exit(state: str) -> int:
+    if ":" in state:
+        return 128 + int(state.split(":")[1]) if not state.startswith("signal") else 130
+    return 3
 
 
 def _quiet_pass(q: Queue) -> None:
@@ -319,6 +454,12 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
     )
     log("job %d (%s) queued: %s" % (jid, name, est.describe()))
+    try:  # what it takes to restart the job if this process ends before it runs
+        save_spec(jid, {"argv": list(cmd), "cwd": os.getcwd(), "env": dict(os.environ),
+                        "log_path": os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
+                        "hard_limit": bool(hard_limit)})
+    except OSError as e:
+        log("warning: could not save job %d for a restart (%s): it won't survive a shutdown" % (jid, e))
     if now:
         try:
             msg, warnings = q.start_now(jid, reason="started with --now")
@@ -335,10 +476,16 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
 
     state = _wait_for_slot(q, jid, wait_timeout)
     if state != "running":
-        log("job %d not started (%s)" % (jid, state))
-        return 130 if state.startswith("signal") else 3
+        if not state.startswith(("parked", "handed")):
+            log("job %d not started (%s)" % (jid, state))
+        return _waited_exit(state)
+    drop_spec(jid)
+    return _run_admitted(q, jid, cmd, dict(os.environ), est, hard_limit, log_file)
 
-    env = os.environ.copy()
+
+def _run_admitted(q: Queue, jid: int, cmd: List[str], env: dict, est: Estimate, hard_limit: bool,
+                  log_file: Optional[str]) -> int:
+    """Run admitted job ``jid``'s command and record how it went."""
     env["GPUQ_JOB_ID"] = str(jid)
     if hard_limit and est.vram_mb and not est.exclusive:
         env["GPUQ_HARD_LIMIT_MB"] = str(est.vram_mb)
@@ -352,13 +499,24 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         return 127
     q.set_child(jid, child.pid)
 
+    stopped = {"by": None}  # the session is ending under the job (shutdown, logout, closed terminal)
+    undo_session = None
     if IS_WIN:
         # The command has its own process group, so Ctrl+C in the terminal reaches only
         # this wrapper: pass it on as Ctrl+Break.
         for s in _stop_signals():
             signal.signal(s, lambda _s, _f: child.interrupt())
+
+        def session_end(event):
+            stopped["by"] = event
+            Queue().mark_interrupted(jid, "the console closed, or Windows logged off or shut down while it ran")
+            child.interrupt()
+
+        undo_session = winapi.on_session_end(session_end)
     else:
         def forward(sig, _frame):
+            if sig in (signal.SIGTERM, signal.SIGHUP):
+                stopped["by"] = sig
             child.send(sig)
 
         # Ctrl-C from a terminal already reaches the child (same process group).
@@ -383,10 +541,12 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
                 stopping.start()
             stopping.tick()
     child.close()
+    if undo_session is not None:
+        undo_session()
     elapsed = time.time() - t0
     if out is not None:
         out.close()
-    q.finish(jid, exit_code=rc)
+    q.finish(jid, exit_code=rc, interrupted=stopped["by"] is not None)
     row = q.db.job(jid)
     peak = (row["peak_vram_mb"] or 0) if row is not None else 0
 

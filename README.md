@@ -94,8 +94,8 @@ estimates or a stored profile, optionally starting it right away), stop jobs,
 edit the shared policy, and get a notification when a job finishes. Each waiting
 job's menu (⋮) moves it to the top, up, down or to the bottom of the queue, or
 starts it now. Starting a job ahead of the queue asks first when other jobs are
-running, since gpuq then doesn't check that it fits. The window adapts down to
-phone width.
+running, since gpuq then doesn't check that it fits. The pause button in the
+header pauses or starts the whole queue. The window adapts down to phone width.
 
 <sub>Screenshots show a staged demo session: simulated GPU telemetry, with placeholder scripts as the queued jobs.</sub>
 
@@ -202,6 +202,8 @@ gpuq run --now ... -- CMD             start right away, even next to running job
 gpuq move ID top|bottom|up|down|N     change a waiting job's place (N as in the # column of status)
 gpuq move ID --before ID / --after ID
 gpuq start ID...                      start waiting jobs now, ahead of the queue
+gpuq pause                            running jobs finish; waiting jobs keep their place, none starts
+gpuq resume                           start the queue again (and restart jobs a shutdown left waiting)
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, ...
@@ -221,19 +223,60 @@ nothing else starts until it ends) and when it is a profiling run (jobs next to
 it skew its measurements), but starts it anyway. If the GPU runs out of memory,
 this job or a running one can crash.
 
+`gpuq pause` stops the queue from starting jobs. Running jobs carry on, waiting
+jobs keep their places, new jobs join the line, and `gpuq start ID` still starts
+one by hand. `gpuq resume` (Start in the app) lets the queue go again.
+
+### Shutdown, restart and closed terminals
+
+The queue lives in a file, so it survives a restart, and suspend doesn't touch
+it at all. What doesn't survive a shutdown is the `gpuq run` process that holds
+each job. To bring its job back, `gpuq run` saves the command, its folder and its
+environment in `~/.local/state/gpuq/jobs/ID.json`, readable by you alone and
+deleted once the job starts. Then:
+
+* **A waiting job** whose `gpuq run` ends without being told to cancel (shutdown,
+  logout, SIGTERM, a kill) keeps its place in the queue, *parked*. `gpuq resume`
+  starts a new gpuq in the background for each parked job, in its saved folder
+  and environment, with its output in a log file (its `--log`, or
+  `~/.local/state/gpuq/logs/job-ID.log`). Ctrl-C still cancels a waiting job.
+* **A closed terminal** (SIGHUP) doesn't park the job: a background gpuq takes
+  it over right away, and the job runs when its turn comes, with output to the
+  log file.
+* **After a restart**, the queue comes back **paused**, with the parked jobs in
+  their places, until you press Start (`gpuq resume`). With
+  `gpuq config start_at_login=true` (or "Start waiting jobs when I log in" in the
+  app), a login entry runs `gpuq resume --login` instead and starts them for you,
+  unless you had paused the queue yourself.
+* **A job that was running** when the computer shut down is marked
+  `interrupted` and isn't run again: it may have half-written its output, and
+  only you know whether to rerun it.
+
+On Windows, a console window closing counts as a closed terminal, and log-off or
+shutdown as SIGTERM. With Fast Startup on, "shut down" hibernates Windows
+instead, so gpuq pauses the queue itself when it is told the session is ending.
+Jobs queued by the guard (a program started without `gpuq run`) are part of that
+program, so they end with it.
+
 Programs that started waiting under an older gpuq keep its code in memory, and
 their scheduling passes still order the queue by priority, then FIFO, until they
 exit. The capacity rules hold either way; only the order can drift until then.
+Code older than `gpuq pause` doesn't know about a paused queue or parked jobs,
+so while such programs are still waiting, they can start jobs in a paused queue
+and mark parked jobs `lost`.
 
 ## Failure handling
 
 * **Dead owners**: every job records its owner PID plus `/proc` start time, so
   a reused PID isn't mistaken for the owner. A pass that finds the owner gone
-  marks the job `lost` and frees its slot.
+  marks the job `lost` and frees its slot, or parks it if it can be restarted
+  (see [Shutdown, restart and closed terminals](#shutdown-restart-and-closed-terminals)).
 * **Orphans**: `gpuq run` children get `PR_SET_PDEATHSIG`, so killing the
   wrapper kills the job rather than leaving an untracked GPU user.
-* **Signals**: Ctrl-C or SIGTERM while waiting cancels the queue entry. While
-  running, signals are forwarded to the child and its exit code is propagated.
+* **Signals**: Ctrl-C while waiting cancels the queue entry; SIGTERM parks it and
+  SIGHUP hands it to a background gpuq. While running, signals are forwarded to
+  the child and its exit code is propagated; a job stopped by SIGTERM or SIGHUP
+  is recorded as `interrupted`.
 * **Nested / child processes**: a process whose ancestor holds a slot (DataLoader
   workers, `gpuq run` inside a job, launchers) reuses it instead of deadlocking.
 * **Fail-open**: if the queue itself is broken (database unreadable, ...), the

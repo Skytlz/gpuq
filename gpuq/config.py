@@ -28,6 +28,9 @@ DEFAULTS: Dict[str, Any] = {
     # Python modules whose *import* is gated (they grab the GPU eagerly).
     # torch is always handled separately and gated at CUDA init, not at import.
     "gated_imports": ["cupy", "jax", "tensorflow", "pycuda.autoinit", "numba.cuda"],
+    # After a restart, start the jobs that were waiting as soon as you log in. Off: the
+    # queue comes back paused and they wait for `gpuq resume` (Start in the app).
+    "start_at_login": False,
 }
 
 

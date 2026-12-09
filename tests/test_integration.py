@@ -317,7 +317,7 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
         conn.execute("SELECT * FROM job_samples").fetchall()
         conn.execute("SELECT queue_pos FROM jobs").fetchall()
         conn.close()
@@ -491,17 +491,244 @@ class QueueControls(Base):
         r = self.gpuq("status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
         conn.close()
-        self.assertTrue({"queue_pos", "cancel_ts", "log_path"} <= cols, cols)
+        self.assertTrue({"queue_pos", "cancel_ts", "log_path", "parked_ts"} <= cols, cols)
 
     def test_v4_database_from_the_windows_port_branch_is_migrated(self):
         self._migrate(4, "cancel_ts")
 
     def test_v5_database_with_queue_order_is_migrated(self):
         self._migrate(5, "queue_pos")
+
+
+class PauseAndRestart(Base):
+    """gpuq pause / resume, and jobs that outlive their gpuq process (shutdown, logout,
+    closed terminal, kill) or a restart."""
+
+    def setUp(self):
+        super().setUp()
+        self.procs = []
+        self.env["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "xdg-config")  # the login entry goes here
+        if WINDOWS:
+            self.env["GPUQ_RUN_KEY"] = r"Software\gpuq-test-run-%d" % os.getpid()
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+        for p in self.procs:
+            try:
+                p.communicate(timeout=10)
+            except Exception:
+                pass
+        self.gpuq("pause")  # stops restarted holders from starting anything while we clean up
+        for j in self.rows():
+            if j["state"] in ("waiting", "running"):
+                self.gpuq("cancel", str(j["id"]))
+        if WINDOWS:
+            import winreg
+
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, self.env["GPUQ_RUN_KEY"])
+            except OSError:
+                pass
+        super().tearDown()
+
+    def gpuq(self, *args, **kw):
+        return subprocess.run(GPUQ + list(args), env=kw.pop("env", self.env), capture_output=True, text=True,
+                              timeout=60, **kw)
+
+    def bg(self, args, env=None, **kw):
+        p = subprocess.Popen(args, env=env or self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+        self.procs.append(p)
+        return p
+
+    def rows(self):
+        return self.jobs()
+
+    def job(self, jid):
+        return next(j for j in self.rows() if j["id"] == jid)
+
+    def wait_until(self, pred, what, timeout=30):
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            if pred(self.rows()):
+                return
+            time.sleep(0.1)
+        self.fail("timed out waiting for %s: %s" % (what, [(j["id"], j["name"], j["state"]) for j in self.rows()]))
+
+    def queue(self, name, code=None, **kw):
+        n = len(self.rows())
+        p = self.bg(GPUQ + ["run", "--name", name, "--vram", "1G", "--util", "10", "--time", "30s", "--",
+                            sys.executable, "-c", code or "print('%s ran')" % name], **kw)
+        self.wait_until(lambda js: len(js) > n and js[-1]["name"] == name, name + " to be queued")
+        return p, self.rows()[-1]["id"]
+
+    def state(self, jid):
+        return self.job(jid)["state"]
+
+    def test_paused_queue_starts_nothing_until_resumed(self):
+        r = self.gpuq("pause")
+        self.assertIn("queue paused", r.stdout)
+        p, jid = self.queue("a")
+        time.sleep(1.5)
+        self.assertEqual(self.state(jid), "waiting")
+        st = self.gpuq("status")
+        self.assertIn("QUEUE PAUSED", st.stdout)
+        self.assertIn("paused", st.stdout.split("WAITING")[1])
+        self.assertTrue(json.loads(self.gpuq("status", "--json").stdout)["queue"]["paused"])
+        r = self.gpuq("resume")
+        self.assertIn("queue started", r.stdout)
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("a ran", out)
+        self.assertEqual(self.state(jid), "done")
+
+    def test_running_job_finishes_while_paused_and_the_next_waits(self):
+        first, j1 = self.queue("first", "import time; time.sleep(2); print('first ran')")
+        self.wait_until(lambda js: js[0]["state"] == "running", "first to start")
+        self.gpuq("pause")
+        second, j2 = self.queue("second")
+        first.communicate(timeout=30)
+        self.assertEqual(self.state(j1), "done")
+        time.sleep(1.5)
+        self.assertEqual(self.state(j2), "waiting")
+        self.gpuq("resume")
+        second.communicate(timeout=30)
+        self.assertEqual(self.state(j2), "done")
+
+    def test_start_now_still_works_while_paused(self):
+        self.gpuq("pause")
+        p, jid = self.queue("urgent")
+        r = self.gpuq("start", str(jid))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p.communicate(timeout=30)
+        self.assertEqual(self.state(jid), "done")
+        self.assertTrue(json.loads(self.gpuq("status", "--json").stdout)["queue"]["paused"])
+
+    def _restartable(self, name):
+        """A job queued (paused) from its own folder and environment, which it prints."""
+        folder = os.path.join(self.tmp, "work dir")
+        os.makedirs(folder, exist_ok=True)
+        env = dict(self.env, GPUQ_TEST_MARKER="marker-42")
+        code = "import os; print('cwd=' + os.getcwd()); print('env=' + os.environ.get('GPUQ_TEST_MARKER', ''))"
+        self.gpuq("pause")
+        p, jid = self.queue(name, code, cwd=folder, env=env)
+        return p, jid, folder
+
+    def _check_restarted_run(self, jid, folder):
+        self.wait_until(lambda js: any(j["id"] == jid and j["state"] == "done" for j in js), "the restarted job")
+        log = self.job(jid)["log_path"]
+        self.assertTrue(log and os.path.exists(log), log)
+        with open(log, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        self.assertIn("cwd=" + os.path.realpath(folder), text.replace(folder, os.path.realpath(folder)))
+        self.assertIn("env=marker-42", text)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "jobs", "%d.json" % jid)), "saved spec kept")
+
+    def test_killed_waiting_job_is_parked_and_resume_restarts_it(self):
+        # A hard kill (or power loss) gives gpuq no chance to react: the next pass parks it.
+        p, jid, folder = self._restartable("killed")
+        p.kill()
+        p.communicate(timeout=10)
+        st = self.gpuq("status")
+        self.assertIn("1 waiting job lost its gpuq process", st.stdout)
+        row = self.job(jid)
+        self.assertEqual(row["state"], "waiting")
+        self.assertIsNotNone(row["parked_ts"])
+        r = self.gpuq("resume", cwd=self.tmp)  # from elsewhere, without the job's environment
+        self.assertIn("job %d restarted" % jid, r.stdout)
+        self._check_restarted_run(jid, folder)
+
+    @unittest.skipIf(WINDOWS, "POSIX signals")
+    def test_sigterm_parks_a_waiting_job(self):
+        p, jid, folder = self._restartable("termed")
+        p.send_signal(signal.SIGTERM)
+        _out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 128 + signal.SIGTERM, err)
+        self.assertIn("parked", err)
+        self.assertIsNotNone(self.job(jid)["parked_ts"])
+        self.gpuq("resume")
+        self._check_restarted_run(jid, folder)
+
+    @unittest.skipIf(WINDOWS, "POSIX signals")
+    def test_closed_terminal_hands_the_job_to_a_background_gpuq(self):
+        p, jid, folder = self._restartable("hungup")
+        p.send_signal(signal.SIGHUP)
+        _out, err = p.communicate(timeout=10)
+        self.assertIn("continues in the background", err)
+        self.wait_until(lambda js: any(j["id"] == jid and j["pid"] and not j["parked_ts"] for j in js),
+                        "a background gpuq to take the job over")
+        self.assertEqual(self.state(jid), "waiting")  # still paused
+        self.gpuq("resume")
+        self._check_restarted_run(jid, folder)
+
+    @unittest.skipIf(WINDOWS, "POSIX signals")
+    def test_ctrl_c_still_cancels_a_waiting_job(self):
+        self.gpuq("pause")
+        p, jid = self.queue("interrupted")
+        p.send_signal(signal.SIGINT)
+        p.communicate(timeout=10)
+        self.assertEqual(self.state(jid), "cancelled")
+        self.assertFalse(os.path.exists(os.path.join(self.home, "jobs", "%d.json" % jid)))
+
+    def _autostart_present(self):
+        if WINDOWS:
+            import winreg
+
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.env["GPUQ_RUN_KEY"]) as k:
+                    return "resume --login" in winreg.QueryValueEx(k, "gpuq")[0]
+            except OSError:
+                return False
+        path = os.path.join(self.env["XDG_CONFIG_HOME"], "autostart", "io.gpuq.Resume.desktop")
+        if not os.path.exists(path):
+            return False
+        with open(path) as f:
+            return "resume --login" in f.read()
+
+    def test_restart_interrupts_running_jobs_and_holds_waiting_ones_for_start(self):
+        boot = time.time() - 3600
+        self.env["GPUQ_FAKE_BOOT_TIME"] = repr(boot)
+        run, j_run = self.queue("was-running", "import time; time.sleep(60)")
+        self.wait_until(lambda js: js[0]["state"] == "running", "the first job to start")
+        self.gpuq("config", "max_running=1")
+        wait, j_wait = self.queue("was-waiting")
+        self.gpuq("status")  # the queue records this boot
+        for p in (run, wait):  # the power goes out
+            p.kill()
+            p.communicate(timeout=10)
+        self.gpuq("config", "max_running=4")
+        self.env["GPUQ_FAKE_BOOT_TIME"] = repr(time.time() + 120)  # ... and the machine starts again
+        st = self.gpuq("status")
+        self.assertIn("QUEUE PAUSED after the computer restarted", st.stdout)
+        self.assertEqual(self.state(j_run), "interrupted")
+        self.assertEqual(self.state(j_wait), "waiting")
+        self.assertIsNotNone(self.job(j_wait)["parked_ts"])
+        # At login, with start_at_login off (the default), it stays paused.
+        r = self.gpuq("resume", "--login")
+        self.assertEqual(r.stdout.strip(), "")
+        self.assertTrue(json.loads(self.gpuq("status", "--json").stdout)["queue"]["paused"])
+        # Turning the setting on adds the login entry, which then starts the queue.
+        r = self.gpuq("config", "start_at_login=true")
+        self.assertTrue(self._autostart_present(), r.stdout)
+        r = self.gpuq("resume", "--login")
+        self.assertIn("job %d restarted" % j_wait, r.stdout)
+        self.wait_until(lambda js: any(j["id"] == j_wait and j["state"] == "done" for j in js), "the waiting job")
+        self.assertEqual(self.state(j_run), "interrupted")  # not run again
+        self.gpuq("config", "start_at_login=false")
+        self.assertFalse(self._autostart_present())
+
+    def test_login_entry_leaves_a_queue_you_paused_alone(self):
+        self.gpuq("config", "start_at_login=true")
+        self.gpuq("pause")
+        r = self.gpuq("resume", "--login")
+        self.assertIn("paused by you", r.stdout)
+        self.assertTrue(json.loads(self.gpuq("status", "--json").stdout)["queue"]["paused"])
+        self.gpuq("config", "start_at_login=false")
 
 
 class Paths(Base):

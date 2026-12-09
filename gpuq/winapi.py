@@ -305,6 +305,36 @@ def has_console() -> bool:
     return _k32.GetConsoleProcessList(buf, 4) > 0
 
 
+CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT = 2, 5, 6
+_SESSION_HANDLERS: List = []  # keeps the ctypes callbacks alive
+
+
+def on_session_end(callback: Callable[[int], None]) -> Callable[[], None]:
+    """Call ``callback(event)`` when this console closes (CTRL_CLOSE_EVENT), the user logs
+    off or Windows shuts down. It runs on another thread, and Windows ends the process soon
+    after it returns, so it must be quick. Returns a function that removes the hook."""
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.DWORD)
+    def handler(event):
+        if event not in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
+            return False  # Ctrl+C / Ctrl+Break: Python's own handling
+        try:
+            callback(int(event))
+        except Exception:
+            pass
+        return True
+
+    _SESSION_HANDLERS.append(handler)
+    _k32.SetConsoleCtrlHandler(handler, True)
+
+    def undo() -> None:
+        _k32.SetConsoleCtrlHandler(handler, False)
+        if handler in _SESSION_HANDLERS:
+            _SESSION_HANDLERS.remove(handler)
+
+    return undo
+
+
 def send_break(pid: int, attach: bool = False) -> bool:
     """Ctrl+Break to the process group led by ``pid``.
 

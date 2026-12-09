@@ -57,6 +57,7 @@ STATE = {  # result -> (icon, label, css class)
     "failed": ("dialog-error-symbolic", "Failed", "error"),
     "cancelled": ("process-stop-symbolic", "Cancelled", "dim-label"),
     "lost": ("dialog-warning-symbolic", "Lost", "warning"),
+    "interrupted": ("system-shutdown-symbolic", "Interrupted", "warning"),
     "running": ("media-playback-start-symbolic", "Running", "accent"),
     "waiting": ("content-loading-symbolic", "Waiting", "dim-label"),
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sqlite3
@@ -15,7 +16,11 @@ from .nvml import GpuSnapshot, get_probe
 from .scheduler import JobView, Policy, plan, simulate
 from .units import fmt_mb
 
-TERMINAL = ("done", "failed", "cancelled", "lost")
+TERMINAL = ("done", "failed", "cancelled", "lost", "interrupted")
+
+# Two boot times closer than this are the same boot (Windows derives it from an uptime).
+BOOT_SLACK_S = 60.0
+PARKED_NOTE = "its gpuq process ended while it waited; it restarts when the queue is started"
 
 # The queue order in SQL: must match scheduler.order(). Jobs without a position were
 # queued by an older gpuq (still loaded in a long-running process); they go last.
@@ -63,6 +68,74 @@ def _renumber(c: sqlite3.Connection, ids: List[int]) -> None:
 
 def _not_waiting(row: Optional[sqlite3.Row]) -> QueueError:
     return QueueError("no such job" if row is None else "already %s" % row["state"])
+
+
+def _add_note(c: sqlite3.Connection, job_id: int, text: str) -> None:
+    c.execute(
+        """UPDATE jobs SET note = CASE WHEN COALESCE(note, '') = '' THEN :t
+                                       WHEN instr(note, :t) > 0 THEN note
+                                       ELSE note || '; ' || :t END
+           WHERE id = :id""",
+        {"t": text, "id": job_id},
+    )
+
+
+# ------------------------------------------------- restarting a waiting job
+# `gpuq run` saves what it takes to start its command again: if the gpuq process holding
+# a waiting job ends (shutdown, logout, a closed terminal, a kill), the job is parked
+# rather than lost, and `gpuq resume` starts a new holder for it. The environment can
+# hold secrets, so the file is the user's alone, and it is deleted once the job starts.
+
+
+def spec_path(job_id: int) -> str:
+    return os.path.join(config.home(), "jobs", "%d.json" % job_id)
+
+
+def save_spec(job_id: int, spec: dict) -> None:
+    path = spec_path(job_id)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(spec, f)
+    os.replace(path + ".tmp", path)
+
+
+def load_spec(job_id: int) -> Optional[dict]:
+    try:
+        with open(spec_path(job_id)) as f:
+            spec = json.load(f)
+        return spec if isinstance(spec, dict) and spec.get("argv") else None
+    except (OSError, ValueError):
+        return None
+
+
+def drop_spec(job_id: int) -> None:
+    try:
+        os.unlink(spec_path(job_id))
+    except OSError:
+        pass
+
+
+def _qs_get(c: sqlite3.Connection, key: str) -> Optional[str]:
+    row = c.execute("SELECT value FROM queue_state WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _qs_set(c: sqlite3.Connection, key: str, value: Optional[str]) -> None:
+    if value is None:
+        c.execute("DELETE FROM queue_state WHERE key=?", (key,))
+    else:
+        c.execute("INSERT OR REPLACE INTO queue_state (key, value) VALUES (?, ?)", (key, value))
+
+
+def _set_paused(c: sqlite3.Connection, reason: str) -> bool:
+    """Pause the queue (reason: user | restart). False if it already was."""
+    if _qs_get(c, "paused") == "1":
+        return False
+    _qs_set(c, "paused", "1")
+    _qs_set(c, "paused_since", repr(time.time()))
+    _qs_set(c, "paused_reason", reason)
+    return True
 
 
 def _job_alive(row: sqlite3.Row) -> bool:
@@ -155,27 +228,60 @@ class Queue:
             return jid
 
     # -------------------------------------------------------------- scheduling
-    def _reap(self, c: sqlite3.Connection) -> None:
-        for row in c.execute("SELECT * FROM jobs WHERE state IN ('waiting','running')").fetchall():
-            if not _job_alive(row):
-                if row["cancel_ts"]:  # stopped by `gpuq cancel`, as asked
-                    c.execute("UPDATE jobs SET state='cancelled', end_ts=? WHERE id=?", (time.time(), row["id"]))
-                else:
-                    c.execute(
-                        "UPDATE jobs SET state='lost', end_ts=?, note=COALESCE(note,'') || ? WHERE id=?",
-                        (time.time(), "owner process exited without releasing", row["id"]),
-                    )
-                _summarize(c, row["id"])
+    def _reap(self, c: sqlite3.Connection) -> List[int]:
+        """End the jobs whose processes are gone. A waiting job that can be started again
+        is parked instead. Returns the ids it parked."""
+        parked = []
+        boot = procs.boot_time()
+        for row in c.execute("SELECT * FROM jobs WHERE state IN ('waiting','running') AND parked_ts IS NULL").fetchall():
+            if _job_alive(row):
+                continue
+            jid, now = row["id"], time.time()
+            if row["cancel_ts"]:  # stopped by `gpuq cancel`, as asked
+                c.execute("UPDATE jobs SET state='cancelled', end_ts=? WHERE id=?", (now, jid))
+            elif row["state"] == "waiting" and os.path.exists(spec_path(jid)):
+                c.execute("UPDATE jobs SET pid=NULL, pid_start=NULL, parked_ts=? WHERE id=?", (now, jid))
+                _add_note(c, jid, PARKED_NOTE)
+                parked.append(jid)
+                continue
+            elif row["state"] == "running" and boot and (row["start_ts"] or now) < boot - BOOT_SLACK_S:
+                # It was running when the computer shut down: record that, don't rerun it.
+                last = c.execute("SELECT MAX(ts) FROM job_samples WHERE job_id=?", (jid,)).fetchone()[0]
+                c.execute("UPDATE jobs SET state='interrupted', end_ts=? WHERE id=?",
+                          (min(boot, last or row["start_ts"] or boot), jid))
+                _add_note(c, jid, "the computer shut down or restarted while it ran")
+            else:
+                c.execute(
+                    "UPDATE jobs SET state='lost', end_ts=?, note=COALESCE(note,'') || ? WHERE id=?",
+                    (now, "owner process exited without releasing", jid),
+                )
+            drop_spec(jid)
+            _summarize(c, jid)
+        return parked
+
+    def _note_boot(self, c: sqlite3.Connection) -> bool:
+        """Record the current boot; True if it differs from the last one the queue saw."""
+        boot = procs.boot_time()
+        seen = _qs_get(c, "boot")
+        if boot and (seen is None or abs(float(seen) - boot) > BOOT_SLACK_S):
+            _qs_set(c, "boot", repr(boot))
+            return seen is not None
+        return False
 
     def schedule_pass(self) -> Tuple[GpuSnapshot, List[int]]:
         """Reap dead jobs, refresh measurements, admit whatever fits. Returns admitted ids."""
         snap = self.probe.snapshot()
         with self.db.tx() as c:
+            restarted = self._note_boot(c)
             self._reap(c)
+            if restarted and c.execute("SELECT 1 FROM jobs WHERE state='waiting' AND parked_ts IS NOT NULL").fetchone():
+                # Jobs survived a restart: they wait for `gpuq resume` (or the login autostart).
+                _set_paused(c, "restart")
             if c.execute("SELECT 1 FROM jobs WHERE state='waiting' AND queue_pos IS NULL LIMIT 1").fetchone():
                 _renumber(c, [r["id"] for r in _waiting(c)])  # jobs queued by an older gpuq
             running = c.execute("SELECT * FROM jobs WHERE state='running'").fetchall()
-            waiting = c.execute("SELECT * FROM jobs WHERE state='waiting'").fetchall()
+            # Parked jobs keep their place but have no process to run them until restarted.
+            waiting = c.execute("SELECT * FROM jobs WHERE state='waiting' AND parked_ts IS NULL").fetchall()
             usage, owner = _attribute(snap, running)
             sm: Dict[int, int] = {}
             for pid, jid in owner.items():
@@ -196,7 +302,7 @@ class Queue:
                              (SELECT 1 FROM job_samples WHERE job_id=? AND ts > ?)""",
                         (r["id"], snap.ts, mb, sm_util, snap.util, r["id"], snap.ts - SAMPLE_EVERY_S + 0.25),
                     )
-            if not waiting:
+            if not waiting or _qs_get(c, "paused") == "1":
                 return snap, []
             now = time.time()
             admit = plan(
@@ -239,6 +345,8 @@ class Queue:
                 return "cancelled"
             if row["state"] != "waiting":
                 return row["state"]
+            if row["pid"] != os.getpid():  # parked, or another gpuq took it over: not ours to run
+                return "handed"
             if timeout is not None and time.time() - t0 > timeout:
                 self.cancel(job_id, reason="wait timeout")
                 return "timeout"
@@ -260,11 +368,15 @@ class Queue:
         peak_vram_mb: Optional[int] = None,
         mean_util: Optional[float] = None,
         torch_peak_mb: Optional[int] = None,
+        interrupted: bool = False,
     ) -> None:
-        state = "done" if exit_code in (0, None) else "failed"
+        """Record a job's end. ``interrupted``: its gpuq process was told to stop (shutdown,
+        logout, a closed terminal), not by `gpuq cancel`."""
+        drop_spec(job_id)
+        state = "done" if exit_code in (0, None) else ("interrupted" if interrupted else "failed")
         with self.db.tx() as c:
             row = c.execute("SELECT state, cancel_ts FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if row is not None and (row["state"] == "cancelled" or (row["cancel_ts"] and state == "failed")):
+            if row is not None and (row["state"] == "cancelled" or (row["cancel_ts"] and state in ("failed", "interrupted"))):
                 state = "cancelled"  # it stopped because it was asked to; a job that still succeeded stays done
             c.execute(
                 """UPDATE jobs SET state=?,
@@ -280,10 +392,20 @@ class Queue:
                 "DELETE FROM job_samples WHERE job_id IN (SELECT id FROM jobs WHERE end_ts < ?)",
                 (time.time() - SAMPLE_RETENTION_DAYS * 86400,),
             )
+        if interrupted:
+            return  # the session is ending: start nothing new now
         try:
             self.schedule_pass()  # hand the freed capacity to the next jobs right away
         except sqlite3.OperationalError:
             pass
+
+    def mark_interrupted(self, job_id: int, why: str) -> None:
+        """Record now that a running job is being interrupted (Windows is logging off or
+        shutting down, and may end this process before the job's end is recorded)."""
+        with self.db.tx() as c:
+            c.execute("UPDATE jobs SET state='interrupted', end_ts=? WHERE id=? AND state='running'", (time.time(), job_id))
+            _add_note(c, job_id, why)
+        drop_spec(job_id)
 
     def cancel(self, job_id: int, reason: str = "cancelled") -> str:
         """Cancel a waiting job, or SIGTERM a running one. Returns what happened."""
@@ -296,6 +418,7 @@ class Queue:
                     "UPDATE jobs SET state='cancelled', end_ts=?, note=? WHERE id=?",
                     (time.time(), reason, job_id),
                 )
+                drop_spec(job_id)
                 return "cancelled (was waiting)"
             if row["state"] != "running":
                 return "already %s" % row["state"]
@@ -368,6 +491,8 @@ class Queue:
             row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if row is None or row["state"] != "waiting":
                 raise _not_waiting(row)
+            if row["parked_ts"]:
+                raise QueueError("its gpuq process has ended; `gpuq resume` (Start in the app) restarts it")
             running = c.execute("SELECT COUNT(*) FROM jobs WHERE state='running'").fetchone()[0]
             c.execute(
                 """UPDATE jobs SET state='running', start_ts=?,
@@ -389,6 +514,55 @@ class Queue:
             warnings.append("it is a profiling run: the jobs running next to it skew its measurements")
         return msg, warnings
 
+    # ------------------------------------------------------- the whole queue
+    def queue_state(self) -> dict:
+        """paused, since, reason (user | restart), and how many waiting jobs are parked."""
+        kv = {r[0]: r[1] for r in self.db.conn.execute("SELECT key, value FROM queue_state").fetchall()}
+        parked = self.db.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE state='waiting' AND parked_ts IS NOT NULL").fetchone()[0]
+        paused = kv.get("paused") == "1"
+        return {"paused": paused, "since": float(kv["paused_since"]) if paused and kv.get("paused_since") else None,
+                "reason": kv.get("paused_reason") if paused else None, "parked": parked}
+
+    def pause(self, reason: str = "user") -> bool:
+        """Stop starting jobs; running ones carry on. False if it already was paused. A
+        pause by the user stays one: the login autostart lifts only a restart's pause."""
+        with self.db.tx() as c:
+            if _set_paused(c, reason):
+                return True
+            if reason == "user":
+                _qs_set(c, "paused_reason", "user")
+            return False
+
+    def unpause(self) -> bool:
+        with self.db.tx() as c:
+            was = _qs_get(c, "paused") == "1"
+            for k in ("paused", "paused_since", "paused_reason"):
+                _qs_set(c, k, None)
+            return was
+
+    def parked_ids(self) -> List[int]:
+        return [r["id"] for r in self.db.conn.execute(
+            "SELECT id FROM jobs WHERE state='waiting' AND parked_ts IS NOT NULL ORDER BY " + WAITING_ORDER)]
+
+    def park(self, job_id: int, pid: int) -> bool:
+        """Leave job ``job_id`` waiting with no process (its holder ``pid`` is stopping)."""
+        with self.db.tx() as c:
+            cur = c.execute("UPDATE jobs SET pid=NULL, pid_start=NULL, parked_ts=? WHERE id=? AND state='waiting' AND pid=?",
+                            (time.time(), job_id, pid))
+            if cur.rowcount:
+                _add_note(c, job_id, PARKED_NOTE)
+            return cur.rowcount == 1
+
+    def claim(self, job_id: int, pid: int) -> bool:
+        """Make ``pid`` the holder of parked job ``job_id``. False if it isn't parked
+        (already restarted by someone else, started, or ended)."""
+        with self.db.tx() as c:
+            cur = c.execute(
+                "UPDATE jobs SET pid=?, pid_start=?, parked_ts=NULL WHERE id=? AND state='waiting' AND parked_ts IS NOT NULL",
+                (pid, procs.start_time(pid), job_id))
+            return cur.rowcount == 1
+
     def holder_for(self, pid: int) -> Optional[sqlite3.Row]:
         """The running job whose process tree contains ``pid`` (nested call / child)."""
         chain = set(procs.ancestors(pid))
@@ -405,10 +579,11 @@ class Queue:
         running = conn.execute("SELECT * FROM jobs WHERE state='running' ORDER BY start_ts").fetchall()
         waiting = conn.execute("SELECT * FROM jobs WHERE state='waiting' ORDER BY " + WAITING_ORDER).fetchall()
         now = time.time()
-        eta = simulate(
+        qstate = self.queue_state()
+        eta = {} if qstate["paused"] else simulate(
             now,
             [_view(r, r["cur_vram_mb"] or 0) for r in running],
-            [_view(w) for w in waiting],
+            [_view(w) for w in waiting if not w["parked_ts"]],
             snap.total_mb,
             snap.used_mb,
             self.policy,
@@ -447,6 +622,7 @@ class Queue:
                 "ts": snap.ts,
             },
             "processes": processes,
+            "queue": qstate,
             "policy": dict(self.policy.__dict__),
             "running": [dict(r) for r in running],
             "waiting": [dict(w, est_start=eta.get(w["id"]), position=i + 1) for i, w in enumerate(waiting)],

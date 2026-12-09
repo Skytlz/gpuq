@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     cmd           TEXT,
     cwd           TEXT,
     source        TEXT,             -- run | profile | guard
-    state         TEXT NOT NULL,    -- waiting | running | done | failed | cancelled | lost
+    state         TEXT NOT NULL,    -- waiting | running | done | failed | cancelled | lost | interrupted
     priority      INTEGER NOT NULL DEFAULT 0,
     exclusive     INTEGER NOT NULL DEFAULT 0,
     vram_mb       INTEGER,          -- declared estimate (NULL = whole GPU when exclusive)
@@ -44,9 +44,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     note          TEXT,
     log_path      TEXT,             -- where `--log` sent the job's output
     cancel_ts     REAL,             -- cancel requested for a running job (Windows: its gpuq run stops it)
-    queue_pos     REAL              -- order among waiting jobs, lower first (`gpuq move`)
+    queue_pos     REAL,             -- order among waiting jobs, lower first (`gpuq move`)
+    parked_ts     REAL              -- a waiting job whose gpuq process ended: restarts with the queue
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+
+-- The queue as a whole: paused / paused_since / paused_reason, and boot (last boot seen).
+CREATE TABLE IF NOT EXISTS queue_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 
 -- Usage of each running job over time (recorded by scheduling passes, <= 1 per 2 s).
 CREATE TABLE IF NOT EXISTS job_samples (
@@ -86,9 +93,9 @@ CREATE TABLE IF NOT EXISTS profiles (
 
 # Columns added after the first release, by name. Versions 4 (jobs.cancel_ts, Windows
 # port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
-# database at either version gets the column it lacks.
-SCHEMA_VERSION = 6
-ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"))
+# database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
+SCHEMA_VERSION = 7
+ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"))
 
 
 def _lock(f) -> None:
