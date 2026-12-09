@@ -304,4 +304,9 @@ jobs:
           ls -la out
           # packages.yml creates the release; wait for it.
           for i in $(seq 1 60); do gh release view "$tag" >/dev/null 2>&1 && break; sleep 30; done
-          gh release upload "$tag" out/* --clobber
+          # Add these files to its SHA256SUMS (replacing their lines if this job runs again).
+          gh release download "$tag" -p SHA256SUMS -D sums
+          grep -v -- "-windows-x64" sums/SHA256SUMS > SHA256SUMS || true
+          (cd out && sha256sum *) >> SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$tag" out/* SHA256SUMS --clobber
