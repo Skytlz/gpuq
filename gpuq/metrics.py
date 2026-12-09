@@ -111,12 +111,18 @@ def note_source(job_id, kind: str, path: str, **extra) -> None:
     """Record that job ``job_id``'s curves are (also) in ``path``: one line in its
     sources file. ``extra`` adds fields, e.g. ``pid``. Never raises."""
     try:
-        rec = {"kind": kind, "path": os.path.abspath(path), "ts": time.time()}
-        for k, v in extra.items():
-            rec.setdefault(k, v)
-        _append_line(sources_path(job_id), json.dumps(rec) + "\n")
+        add_source(job_id, kind, path, **extra)
     except Exception as e:
         _debug("could not note %s %r for job %r: %r" % (kind, path, job_id, e))
+
+
+def add_source(job_id, kind: str, path: str, **extra) -> None:
+    """``note_source()`` that raises OSError if the line can't be written: for a folder
+    someone adds to a job by hand (``gpuq metrics --tb``, the app), who should hear of it."""
+    rec = {"kind": kind, "path": os.path.abspath(path), "ts": time.time()}
+    for k, v in extra.items():
+        rec.setdefault(k, v)
+    _append_line(sources_path(job_id), json.dumps(rec) + "\n")
 
 
 # ---------------------------------------------------------------------- log()

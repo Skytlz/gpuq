@@ -312,6 +312,44 @@ def _json_rows(text: str) -> str:
                   lambda m: "[" + ", ".join(x.strip() for x in m.group(1).split(",")) + "]", text)
 
 
+def _add_tb(row, paths: List[str]) -> bool:
+    """`gpuq metrics JOB --tb PATH`: add the logs in each of ``paths`` to the job, saying on
+    stderr what was added. False if any wasn't."""
+    from .curves import add_tb
+
+    def when(ts):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "now"
+
+    ok = True
+    for path in paths:
+        shown = os.path.abspath(os.path.expanduser(path))
+        try:
+            counted, total = add_tb(row["id"], path, row["start_ts"], row["end_ts"])
+        except OSError as e:
+            print("gpuq metrics: %s" % (e.args[0] if len(e.args) == 1 else e), file=sys.stderr)
+            ok = False
+            continue
+        if os.path.isfile(shown):
+            done = "added %s" % shown
+        elif row["start_ts"] is None:
+            done = "added %s: its event files will count from when the job starts" % shown
+        elif counted:
+            done = "added %s: %s from the job's run" % (shown, (
+                "%d event file%s" % (counted, "" if counted == 1 else "s") if counted == total else
+                "%d of its %d event files %s" % (counted, total, "is" if counted == 1 else "are")))
+        else:
+            print("gpuq metrics: %s, not added: %s" % (shown, (
+                "it holds no TensorBoard event file (events.out.tfevents.*)" if not total else
+                "%s created while job %d ran (%s to %s)" % (
+                    "its event file wasn't" if total == 1 else "none of its %d event files was" % total, row["id"],
+                    when(row["start_ts"]), when(row["end_ts"])))),
+                file=sys.stderr)
+            ok = False
+            continue
+        print("job %d: %s" % (row["id"], done), file=sys.stderr)
+    return ok
+
+
 def cmd_metrics(a, _cmd) -> int:
     from .curves import Curves, downsample, smooth
     from .db import DB
@@ -326,6 +364,8 @@ def cmd_metrics(a, _cmd) -> int:
         print("gpuq metrics: no job %d (`gpuq status` and `gpuq history` list the jobs)" % a.job, file=sys.stderr)
         return 2
     job = {k: row[k] for k in ("id", "name", "state", "start_ts", "end_ts")}
+    if a.tb and not _add_tb(row, a.tb):
+        return 1
     c = Curves(a.job, row["start_ts"], row["end_ts"])
     c.refresh()
     snap = c.snapshot()
@@ -1031,7 +1071,8 @@ def build_parser() -> argparse.ArgumentParser:
                               "  gpuq metrics 12                                  every tag of job 12\n"
                               "  gpuq metrics 12 'loss/*' entropy --smooth 0.6    the loss/ tags and any with \"entropy\"\n"
                               "  gpuq metrics 12 loss/approx_kl --json --max-points 100\n"
-                              "                                                   one tag's points, for a script")
+                              "                                                   one tag's points, for a script\n"
+                              "  gpuq metrics 12 --tb runs/ppo/tb                 add logs gpuq didn't see to job 12")
     m.add_argument("job", type=int, metavar="JOB", help="job id (as in `gpuq status` and `gpuq history`)")
     m.add_argument("patterns", nargs="*", metavar="TAG-PATTERN",
                    help="tags to show. With * ? or [ a pattern is matched against the whole tag, upper and lower "
@@ -1047,6 +1088,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "(\"tags\": count, first_step, last_step, last, min, max). With patterns, only the matching "
                         "tags, each with its \"points\": [step, value, wall_time], or [step, value, smoothed, "
                         "wall_time] with --smooth (\"point_fields\" names them). Values that aren't finite are null")
+    m.add_argument("--tb", action="append", metavar="PATH",
+                   help="add the TensorBoard logs in PATH to the job (more than once for several), for a job whose "
+                        "writer gpuq didn't see: TensorFlow's, or one from before gpuq looked for writers. A folder "
+                        "counts as with `gpuq run --tb`: the event files in it that were created while the job ran; "
+                        "an event file counts as it is")
     m.set_defaults(fn=cmd_metrics)
 
     en = sub.add_parser("energy", help="GPU energy and its cost, per day",

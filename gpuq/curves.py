@@ -541,6 +541,35 @@ def job_sources(job_id, start_ts=None, end_ts=None) -> List[Source]:
     return out
 
 
+def add_tb(job_id, path, start_ts=None, end_ts=None) -> Tuple[int, int]:
+    """Add TensorBoard logs to job ``job_id`` by hand: for a job whose writer gpuq didn't
+    see (it ran before gpuq looked for writers, or it is TensorFlow's). Returns (the event
+    files that count for the job, the event files there).
+
+    A folder is added as ``gpuq run --tb`` adds one: its event files count if they were
+    created from ``TBDIR_SLACK_S`` before ``start_ts`` to ``end_ts``. It is only added if
+    some do, or if the job hasn't started (``start_ts`` None: they will count from its
+    start). One event file is added as it is. Raises OSError if ``path`` is neither, or if
+    the job's sources file can't be written."""
+    path = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    if os.path.isfile(path):
+        if not os.path.basename(path).startswith(EVENT_FILE_PREFIX):
+            raise OSError("not a TensorBoard event file (events.out.tfevents.*): %s" % path)
+        metrics.add_source(job_id, "tb", path)
+        return 1, 1
+    if not os.path.isdir(path):
+        raise FileNotFoundError("no such folder: %s" % path)
+    found = _event_files(path)
+    if start_ts is None:
+        counted = len(found)
+    else:
+        counted = sum(1 for _p, created in found
+                      if start_ts - TBDIR_SLACK_S <= created and (end_ts is None or created <= end_ts))
+    if counted or start_ts is None:
+        metrics.add_source(job_id, "tbdir", path)
+    return counted, len(found)
+
+
 def _source_lines(path):
     try:
         with open(path, "rb") as f:
@@ -596,6 +625,9 @@ def _labels(paths):
     for d in folders:
         rel = os.path.relpath(d, parent) if parent else d
         out[d] = "" if rel == os.curdir else rel.replace(os.sep, "/")
+    # A name every folder ends in tells them apart no better: runs/a/tb and runs/b/tb are a and b.
+    while parent and all("/" in rel for rel in out.values()) and len({rel.rsplit("/", 1)[1] for rel in out.values()}) == 1:
+        out = {d: rel.rsplit("/", 1)[0] for d, rel in out.items()}
     return out
 
 

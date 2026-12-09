@@ -241,7 +241,13 @@ own log files, with no TensorBoard install needed, and finds them like this:
   count if they were created from 60 s before the job started until it ended, so
   older runs in the folder stay out; two jobs that log to one folder at the same
   time see each other's files. When a job's files are in several folders, the folder
-  goes before each tag: `train/epoch_loss`, `validation/epoch_loss`.
+  goes before each tag: `train/epoch_loss`, `validation/epoch_loss` (a name they all
+  end in is left out: `runs/a/tb` and `runs/b/tb` give `a/` and `b/`).
+* **Logs gpuq didn't see** (TensorFlow's, or a job's from before gpuq looked for
+  writers) can be added to the job afterwards: **Add Folder…** in Job details →
+  Training, or `gpuq metrics JOB --tb DIR`. A folder counts as with `gpuq run --tb`,
+  its event files from the job's run; nothing is added if none are. One event file
+  (`--tb FILE`) counts as it is.
 * **Numbers the script sends itself**, instead of TensorBoard or as well:
 
   ```python
@@ -337,7 +343,7 @@ What it doesn't do:
 * The guard is loaded when Python starts: a program that was already running when
   gpuq was updated to this version doesn't record its writers (its next run will).
   Nor does Python started without the guard (`-I`, `-E`, `-S`, a scrubbed
-  `PYTHONPATH`); for those, give the folder with `--tb DIR`.
+  `PYTHONPATH`); for those, give the folder with `--tb DIR`, or add it afterwards.
 * Weights & Biases, MLflow, CSV and other loggers aren't read. Log to TensorBoard as
   well, or send the numbers with `metrics.log()`.
 
@@ -357,6 +363,7 @@ gpuq pause                            running jobs finish; waiting jobs keep the
 gpuq resume                           start the queue again (and restart jobs a shutdown left waiting)
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
 gpuq metrics JOB [TAG-PATTERN ...] [--smooth W] [--json] [--max-points N]   training curves
+gpuq metrics JOB --tb DIR             add TensorBoard logs gpuq didn't see to a job
 gpuq energy [--days N] [--json]       GPU energy and its cost per day (energy_price, currency)
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, energy_price, ...

@@ -17,9 +17,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gio, GLib, Gtk, Pango  # noqa: E402
 
-from ..curves import MAX_SMOOTHING, Curves, Snapshot, job_sources  # noqa: E402
+from ..curves import MAX_SMOOTHING, Curves, Snapshot, add_tb, job_sources  # noqa: E402
 from .charts import StepChart  # noqa: E402
 from .timeseries import SmoothedCurve, fmt_count, group_tags, group_title, training_summary  # noqa: E402
 from .widgets import ChartCard, label, set_text  # noqa: E402
@@ -124,7 +124,8 @@ class _Group:
 
 
 class TrainingSection(Gtk.Box):
-    """Job details → Training. Hidden until the job turns out to have curve files."""
+    """Job details → Training: the job's curves, or how it can get some (Add Folder…).
+    Hidden for a job that ended without starting."""
 
     REFRESH_S = 5
 
@@ -133,6 +134,7 @@ class TrainingSection(Gtk.Box):
         self.window = window
         self.curves = Curves(job["id"], job.get("start_ts"), job.get("end_ts"))
         self.state = job["state"]
+        self.cwd = job.get("cwd")
         self.snap = Snapshot()  # the data on screen
         self.weight = smoothing_pref(window.prefs)
         self.groups: Dict[str, _Group] = {}
@@ -141,7 +143,7 @@ class TrainingSection(Gtk.Box):
         self._sources = None
         self._timer = self._smooth_timer = 0
         self._busy = self._again = self._closed = self._syncing = False
-        self.set_visible(False)
+        self._update_visible(job)
 
         head = Gtk.Box(spacing=12)
         intro = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
@@ -149,6 +151,12 @@ class TrainingSection(Gtk.Box):
         self.sub = label("", ["dim-label"], wrap=True)
         intro.append(self.sub)
         head.append(intro)
+        self.add_button = Gtk.Button(label="Add Folder…", valign=Gtk.Align.CENTER,
+                              tooltip_text="Add a folder of TensorBoard logs this job wrote, for logs gpuq didn't "
+                                           "find on its own")
+        self.add_button.add_css_class("flat")
+        self.add_button.connect("clicked", self._on_add)
+        head.append(self.add_button)
         self.files = Gtk.MenuButton(label="Files", valign=Gtk.Align.CENTER,
                                     tooltip_text="The files these curves are read from")
         self.files.add_css_class("flat")
@@ -160,6 +168,14 @@ class TrainingSection(Gtk.Box):
         self.files.set_popover(pop)
         head.append(self.files)
         self.append(head)
+        self.added = label("", ["caption"], wrap=True)  # what Add Folder… did
+        self.added.set_visible(False)
+        self.append(self.added)
+        self.empty = label("TensorBoard writers a job opens are found on their own. For other logs (TensorFlow, "
+                           "Keras, or a job from before gpuq looked for writers), add their folder.", ["dim-label"],
+                           wrap=True)
+        self.empty.set_visible(False)
+        self.append(self.empty)
 
         # one row of controls above every chart they scope
         controls = self.controls = Gtk.Box(spacing=18)  # stacked by the dialog's narrow breakpoint
@@ -190,6 +206,11 @@ class TrainingSection(Gtk.Box):
         self.note = label("", ["dim-label"], wrap=True)
         self.note.set_visible(False)
         self.append(self.note)
+        for w in (self.files, self.controls, self.box):  # until there are curves
+            w.set_visible(False)
+
+    def _update_visible(self, job: dict) -> None:
+        self.set_visible(job.get("start_ts") is not None or job["state"] in LIVE)
 
     # -------------------------------------------------------------- reading
     def start(self) -> None:
@@ -209,6 +230,7 @@ class TrainingSection(Gtk.Box):
         """The job's row of the moment: its start and end times go to the reader; once it
         has ended, the curves are read one last time and no more."""
         self.curves.start_ts, self.curves.end_ts = row.get("start_ts"), row.get("end_ts")
+        self._update_visible(row)
         state, self.state = self.state, row["state"]
         if self._closed or state == self.state:
             return
@@ -250,7 +272,7 @@ class TrainingSection(Gtk.Box):
         if not self._closed and self.snap.generation == 0 and self._busy:
             n = len(found)
             set_text(self.sub, "Reading %d file%s…" % (n, "" if n == 1 else "s"))
-            self.set_visible(True)
+            self.empty.set_visible(False)
         return False
 
     def _refreshed(self) -> bool:
@@ -265,8 +287,12 @@ class TrainingSection(Gtk.Box):
 
     def _show(self, snap: Snapshot) -> None:
         sources = snap.sources()
-        self.set_visible(bool(sources))
+        for w in (self.files, self.controls, self.box):
+            w.set_visible(bool(sources))
+        self.empty.set_visible(not sources)
         if not sources:
+            set_text(self.sub, "No training curves recorded for this job.")
+            self.note.set_visible(False)
             return
         set_text(self.sub, training_summary(sources, snap.last_step, snap.last_wall))
         if sources != self._sources:
@@ -305,6 +331,65 @@ class TrainingSection(Gtk.Box):
                 b.connect("clicked", lambda _b, f=folder: (self.files.popdown(), self.window.open_path(f)))
                 row.append(b)
             self.files_list.append(row)
+
+    # ----------------------------------------------------------- add folder
+    def _on_add(self, _button) -> None:
+        start = self.cwd if self.cwd and os.path.isdir(self.cwd) else os.path.expanduser("~")
+        dlg = Gtk.FileDialog(title="TensorBoard Folder", initial_folder=Gio.File.new_for_path(start))
+
+        def done(d, res):
+            try:
+                f = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if f is not None and f.get_path():
+                self.add_folder(f.get_path())
+
+        dlg.select_folder(self.get_root() or self.window, None, done)
+
+    def add_folder(self, path: str) -> None:
+        """Add the TensorBoard logs in ``path`` to the job (curves.add_tb), on a thread of its
+        own (a big folder takes a while to look through), then say what was added."""
+        c = self.curves
+        self._say("Looking through %s…" % path)
+
+        def work():
+            try:
+                res, err = add_tb(c.job_id, path, c.start_ts, c.end_ts), None
+            except OSError as e:
+                res, err = None, (e.args[0] if len(e.args) == 1 else str(e))
+            GLib.idle_add(self._folder_added, path, res, err)
+
+        threading.Thread(target=work, name="gpuq-add-tb-%d" % c.job_id, daemon=True).start()
+
+    def _folder_added(self, path: str, res, err) -> bool:
+        if self._closed:
+            return False
+        name = "“%s”" % (os.path.basename(path.rstrip("/\\")) or path)
+        if err:
+            self._say("Couldn't add %s: %s." % (name, err), warning=True)
+            return False
+        counted, total = res
+        if counted or self.curves.start_ts is None:
+            if self.curves.start_ts is None:
+                self._say("Added %s: its TensorBoard files will count from when the job starts." % name)
+            else:
+                self._say("Added %s: %s from this job's run." % (name, (
+                    "%d TensorBoard file%s" % (counted, "" if counted == 1 else "s") if counted == total else
+                    "%d of its %d TensorBoard files %s" % (counted, total, "is" if counted == 1 else "are"))))
+            self._refresh()
+        elif total:
+            self._say("Nothing added: %s while this job ran." % (
+                "the TensorBoard file in %s wasn't written" % name if total == 1 else
+                "none of the %d TensorBoard files in %s was written" % (total, name)), warning=True)
+        else:
+            self._say("Nothing added: %s holds no TensorBoard files (events.out.tfevents.*)." % name, warning=True)
+        return False
+
+    def _say(self, text: str, warning: bool = False) -> None:
+        set_text(self.added, text)
+        (self.added.add_css_class if warning else self.added.remove_css_class)("warning")
+        self.added.set_visible(True)
 
     # --------------------------------------------------------------- groups
     def _layout(self, tags: List[str]) -> None:

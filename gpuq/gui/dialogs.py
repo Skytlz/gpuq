@@ -123,7 +123,7 @@ class JobDetailsDialog(Adw.Dialog):
         self.no_samples = label("", ["dim-label"], wrap=True)
         self.no_samples.set_visible(False)
         box.append(self.no_samples)
-        self.training = TrainingSection(window, job)  # shows itself if the job has curves
+        self.training = TrainingSection(window, job)
         box.append(self.training)
 
         group = Adw.PreferencesGroup(title="Details")

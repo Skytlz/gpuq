@@ -1564,10 +1564,11 @@ class TrainingGui(ReaderBase):
         prefs = dict(self.dialogs.PREFS_DEFAULTS)
         window = types.SimpleNamespace(prefs=prefs, open_path=lambda p: None)
         sec = self.training.TrainingSection(window, {"id": 4, "state": "done", "start_ts": 1.0, "end_ts": 2.0})
-        self.assertFalse(sec.get_visible())
+        self.assertFalse(sec.controls.get_visible())  # (until the files are read)
         sec.curves.refresh()
         sec._show(sec.curves.snapshot())
-        self.assertTrue(sec.get_visible())
+        self.assertTrue(sec.controls.get_visible())
+        self.assertFalse(sec.empty.get_visible())
         self.assertEqual(sec.order, ["actions", "loss", ""])
         built = lambda: {n: sorted(sec.groups[n].curves) for n in sec.order}  # noqa: E731
         # nothing remembered: the first group is open, and only its charts were made
@@ -1608,12 +1609,53 @@ class TrainingGui(ReaderBase):
         sec2.stop()
         sec.stop()
 
-    def test_a_job_without_curves_shows_no_section(self):
-        window = types.SimpleNamespace(prefs=dict(self.dialogs.PREFS_DEFAULTS))
-        sec = self.training.TrainingSection(window, {"id": 5, "state": "running", "start_ts": 1.0, "end_ts": None})
+    def test_a_job_without_curves_says_how_to_add_some(self):
+        window = types.SimpleNamespace(prefs=dict(self.dialogs.PREFS_DEFAULTS), open_path=lambda p: None)
+        sec = self.training.TrainingSection(window, {"id": 5, "state": "done", "start_ts": T0 + 30.0,
+                                                     "end_ts": T0 + 90.0})
         sec.curves.refresh()
         sec._show(sec.curves.snapshot())
+        self.assertTrue(sec.get_visible())
+        self.assertEqual(sec.sub.get_label(), "No training curves recorded for this job.")
+        self.assertEqual([w.get_visible() for w in (sec.empty, sec.add_button, sec.files, sec.controls, sec.box)],
+                         [True, True, False, False, False])
+
+        def add(path):
+            sec.add_folder(path)
+            end = time.time() + 10
+            while sec.added.get_label().startswith("Looking") and time.time() < end:
+                GLib.MainContext.default().iteration(False)
+            while sec._busy and time.time() < end:
+                GLib.MainContext.default().iteration(False)
+            return sec.added.get_label()
+
+        from gi.repository import GLib
+
+        # a folder of another run's logs: nothing added, and why
+        other = os.path.join(self.tmp, "other")
+        shutil.copytree(os.path.join(FIXTURE, "keras", "train"), other)
+        os.rename(os.path.join(other, os.listdir(other)[0]), os.path.join(other, "events.out.tfevents.1700000000.h.1.0"))
+        self.assertEqual(add(other), "Nothing added: the TensorBoard file in “other” wasn't written while this job ran.")
+        self.assertTrue(sec.added.has_css_class("warning"))
+        self.assertEqual(add(os.path.join(self.tmp, "nowhere")),
+                         "Couldn't add “nowhere”: no such folder: %s." % os.path.join(os.path.realpath(self.tmp), "nowhere"))
+        self.assertEqual(metrics.sources_path(5) and os.path.exists(metrics.sources_path(5)), False)
+        # this job's logs: added, and their curves shown
+        self.assertEqual(add(os.path.join(FIXTURE, "keras")),
+                         "Added “keras”: 2 TensorBoard files from this job's run.")
+        self.assertFalse(sec.added.has_css_class("warning"))
+        self.assertEqual([w.get_visible() for w in (sec.empty, sec.files, sec.controls, sec.box)],
+                         [False, True, True, True])
+        self.assertEqual(sec.order, ["train", "validation"])
+        sec.stop()
+
+    def test_no_section_for_a_job_that_never_started(self):
+        window = types.SimpleNamespace(prefs=dict(self.dialogs.PREFS_DEFAULTS))
+        sec = self.training.TrainingSection(window, {"id": 5, "state": "waiting", "start_ts": None, "end_ts": None})
+        self.assertTrue(sec.get_visible())  # (a folder can be added before it starts)
+        sec.set_job({"id": 5, "state": "cancelled", "start_ts": None, "end_ts": 5.0})
         self.assertFalse(sec.get_visible())
+        sec.stop()
 
     def test_the_new_job_command(self):
         args = self.dialogs.job_args
@@ -1788,6 +1830,60 @@ class MetricsCli(ti.Base):
         """The table under the header line: {tag: [the other columns]}, in order."""
         lines = out.splitlines()
         return [re.split(r"\s{2,}", line) for line in lines[lines.index("") + 1:]]
+
+    def test_adding_logs_gpuq_did_not_see(self):
+        # A job that ran from 1000 to 2000: runs/a/tb has its file, runs/b/tb another run's.
+        jid = self.job()
+        runs = os.path.join(self.tmp, "runs")
+        mine = os.path.join(runs, "a", "tb", "events.out.tfevents.1001.host.1.0")
+        other = os.path.join(runs, "b", "tb", "events.out.tfevents.5000.host.2.0")
+        write_events(mine, FILE_VERSION, event(1, 1001.0, simple("loss", 2.0)), event(2, 1002.0, simple("loss", 1.0)))
+        write_events(other, FILE_VERSION, event(1, 5001.0, simple("loss", 9.0)))
+        # another run's folder: not added, and why
+        r = self.metrics(jid, "--tb", os.path.dirname(other))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("%s, not added: its event file wasn't created while job %d ran (" % (os.path.dirname(other), jid),
+                      r.stderr)
+        self.assertFalse(os.path.exists(metrics.sources_path(jid)))
+        r = self.metrics(jid, "--tb", os.path.join(self.tmp, "nowhere"))
+        self.assertEqual((r.returncode, r.stderr.strip()),
+                         (1, "gpuq metrics: no such folder: %s" % os.path.join(self.tmp, "nowhere")))
+        # the folder of both: only the job's run counts, labelled by run (not by the "tb" both end in)
+        r = self.metrics(jid, "--tb", runs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "job %d: added %s: 1 of its 2 event files is from the job's run\n" % (jid, runs))
+        self.assertIn("\nloss  ", r.stdout)
+        data = self.json(jid, "loss")
+        self.assertEqual([s["path"] for s in data["sources"]], [mine])
+        self.assertEqual(data["tags"]["loss"]["points"], [[1, 2.0, 1001.0], [2, 1.0, 1002.0]])
+        # one event file, added as it is; with its neighbour's folder, both runs have labels
+        r = self.metrics(jid, "--tb", other)
+        self.assertEqual((r.returncode, r.stderr), (0, "job %d: added %s\n" % (jid, other)))
+        self.assertEqual(sorted(self.json(jid)["tags"]), ["a/loss", "b/loss"])
+        r = self.metrics(jid, "--tb", os.path.join(self.tmp, "x.txt"))
+        self.assertEqual(r.returncode, 1)
+        with open(os.path.join(self.tmp, "x.txt"), "w") as f:
+            f.write("x")
+        r = self.metrics(jid, "--tb", os.path.join(self.tmp, "x.txt"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not a TensorBoard event file", r.stderr)
+
+    def test_adding_a_folder_to_a_job_that_has_not_started(self):
+        jid = self.job(state="waiting")
+        from gpuq import db
+
+        d = db.DB(os.path.join(self.home, "queue.db"))
+        with d.tx() as c:
+            c.execute("UPDATE jobs SET start_ts=NULL, end_ts=NULL WHERE id=?", (jid,))
+        d.close()
+        logs = os.path.join(self.tmp, "logs")
+        os.makedirs(logs)
+        r = self.metrics(jid, "--tb", logs)
+        self.assertEqual((r.returncode, r.stderr), (0, "job %d: added %s: its event files will count from when the "
+                                                       "job starts\n" % (jid, logs)))
+        with open(metrics.sources_path(jid)) as f:
+            self.assertEqual([json.loads(line)["kind"] for line in f], ["tbdir"])
 
     def test_the_table_lists_every_tag(self):
         jid = self.stage()
