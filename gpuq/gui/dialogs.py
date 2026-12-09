@@ -389,6 +389,8 @@ class NewJobDialog(Adw.Dialog):
         pp = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if PYHOOK not in pp:
             env["PYTHONPATH"] = os.pathsep.join([PYHOOK] + pp)
+        if os.name == "nt":  # one encoding for the whole log: gpuq's lines and a Python job's own
+            env.setdefault("PYTHONIOENCODING", "utf-8")
         try:
             with open(log, "ab") as f:
                 f.write(("$ gpuq %s\n" % shlex.join(cmd[shown:])).encode())

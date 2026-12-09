@@ -14,12 +14,15 @@ Until then a `v*` tag publishes the Windows files unsigned.
 | Python runtime, GTK 4, libadwaita and the other DLLs in the folder | no | SignPath Foundation signs only a project's own files; [its terms](https://signpath.org/terms) allow shipping upstream binaries unsigned next to them |
 | `unins000.exe` (the uninstaller Setup writes) | no | Inno Setup can sign it only with a local signing tool during the build |
 
-So Windows' warning for unknown publishers goes away for the installer and the programs. But
-with **Smart App Control** on, Windows still blocks the unsigned GTK DLLs, and with them the
-app (`docs/windows-port.md`). PyTorch is blocked there too, so users who run GPU jobs mostly
-have it off already. If SignPath Foundation ever requires every file to be signed, the way out
-is a certificate of the project's own (for example Azure Artifact Signing) that can sign
-everything.
+So Windows' warning for unknown publishers goes away for the installer and the programs.
+**Smart App Control** is less predictable. It asks Microsoft's cloud reputation service
+first, and requires a signature only when the cloud has no confident verdict. Then it blocks
+the unsigned DLLs, and with them the program that loads them (`docs/windows-port.md`). The
+unsigned v0.1.0-rc2 build, all 137 of its binaries unsigned, ran on the test laptop with
+Smart App Control on. But each build has new file hashes and can get a different verdict.
+If SignPath Foundation ever requires every file to be signed, or Smart App Control starts
+blocking the build, the way out is a certificate of the project's own (for example Azure
+Artifact Signing) that can sign everything.
 
 ## How a release is signed
 

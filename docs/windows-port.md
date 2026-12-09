@@ -26,19 +26,27 @@ everything that needs no GPU:
 | sitecustomize via PYTHONPATH | loads in every Python tested, 3.9 to 3.15, including the new Python install manager |
 
 **Smart App Control** (on by default on many new Windows 11 PCs, on on the test
-laptop) blocks unsigned code. It blocked pip's `torch.dll` (WinError 4551) and an
-unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
-`nvml.dll` and plain `.py` files (including `sitecustomize.py`) run fine. Consequences:
+laptop) asks Microsoft's cloud reputation service about each program and DLL, and
+requires a valid signature only when the cloud has no confident verdict. On the test
+laptop it blocked pip's `torch.dll` (WinError 4551) and an unsigned standalone Python
+(0xC0E90002). Signed python.org Python, `nvcuda.dll`, `nvml.dll` and plain `.py` files
+(including `sitecustomize.py`) run fine. Yet the unsigned v0.1.0-rc2 build installed and
+ran there with Smart App Control on: none of its 137 binaries is signed, and the Code
+Integrity log, which recorded the other blocks, has no entry for it. So a signature
+alone doesn't predict the outcome, and a new build (new hashes) can get a different
+verdict. Consequences:
 - SignPath Foundation signs only "software artifacts built from their own source code".
   Upstream binaries such as the GTK and PyGObject DLLs "must not be signed using your
   subscription", though they "may be included in signed packages and installers"
   ([terms](https://signpath.org/terms)). So gpuq signs its installer and its own
   executables. python.org's Python DLL and `.pyd` files are already signed by the PSF.
-  The GTK stack stays unsigned, so with Smart App Control on, Windows blocks it and
-  the app can't start. The CLI and the guard are unaffected.
+  The Python runtime and GTK stack in the build stay unsigned, so where Smart App
+  Control's cloud check has no verdict, Windows blocks them and neither `gpuq.exe` nor
+  the app starts. The guard is unaffected: it is plain `.py` files run by the user's own
+  Python.
 - That matters less than it sounds: Smart App Control equally blocks PyTorch's unsigned
-  `torch.dll` (and other CUDA stacks' DLLs). A machine where gpuq has any work to do has
-  Smart App Control off already. SignPath reserves the right to require fully signed
+  `torch.dll` (and other CUDA stacks' DLLs), so a machine where gpuq has work to do
+  usually has Smart App Control off already. SignPath reserves the right to require fully signed
   packages later; if that happens, the app needs signed GTK binaries from upstream.
 - `gpuq doctor` reports when Smart App Control is on, because it can stop a user's
   CUDA stack from loading before gpuq is involved at all.

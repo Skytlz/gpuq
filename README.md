@@ -280,9 +280,10 @@ Its Tasks page has one checkbox for each change to your environment: the guard o
 `gpuq.exe install`.
 
 The Windows build is new, and not signed yet ([`docs/signing.md`](docs/signing.md)).
-SmartScreen warns about an unknown publisher, and with Smart App Control on, Windows won't
-run it at all. Smart App Control blocks PyTorch's own DLLs too, so machines that run
-PyTorch usually have it off. Design notes and the hardware test are in
+SmartScreen warns about an unknown publisher. Smart App Control, where it is on, lets an
+unsigned program run only if Microsoft's cloud reputation service trusts it. On our test
+laptop, with Smart App Control on, this release installed and ran, but a later build can get
+a different verdict. Design notes and the hardware test are in
 [`docs/windows-port.md`](docs/windows-port.md).
 
 ### From a checkout

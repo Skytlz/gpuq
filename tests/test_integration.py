@@ -505,6 +505,22 @@ class QueueControls(Base):
 
 
 class Paths(Base):
+    def test_degree_sign_survives_a_pipe(self):
+        """`gpuq status` into a pipe: "°C" decodes with the encoding the reading shell uses
+        (Windows: the console's output code page; it used to arrive as "40\ufffdC")."""
+        env = {k: v for k, v in self.env.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        out = subprocess.run(GPUQ + ["status"], env=env, capture_output=True, timeout=60).stdout
+        enc = "utf-8"
+        if WINDOWS:
+            from gpuq import cli
+
+            saved = {k: os.environ.pop(k) for k in ("PYTHONIOENCODING", "PYTHONUTF8") if k in os.environ}
+            try:
+                enc = cli.pipe_encoding()
+            finally:
+                os.environ.update(saved)
+        self.assertIn("40\u00b0C", out.decode(enc), out)
+
     def test_repo_path_resolves_through_pyhook_symlink(self):
         # With pyhook on PYTHONPATH, sitecustomize imports gpuq via the pyhook/gpuq symlink
         # before bin/gpuq runs; install/doctor must still use the real repo path.

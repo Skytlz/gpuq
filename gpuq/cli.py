@@ -660,8 +660,42 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def pipe_encoding() -> Optional[str]:
+    """Windows: the encoding for gpuq's output when it goes to a pipe or a file.
+
+    PowerShell and cmd decode a program's piped output with the console's output code page,
+    but Python encodes it with the ANSI code page, so "40°C" arrived as "40\ufffdC". This
+    matches the console (UTF-8 without one). None where nothing needs changing: not Windows,
+    or PYTHONIOENCODING / PYTHONUTF8 already chose."""
+    if os.name != "nt" or os.environ.get("PYTHONIOENCODING") or os.environ.get("PYTHONUTF8"):
+        return None
+    import codecs
+    import ctypes
+
+    cp = ctypes.WinDLL("kernel32").GetConsoleOutputCP()  # 0 without a console
+    enc = "utf-8" if cp in (0, 65001) else "cp%d" % cp
+    try:
+        codecs.lookup(enc)
+    except LookupError:
+        enc = "utf-8"
+    return enc
+
+
+def _match_pipe_encoding() -> None:
+    enc = pipe_encoding()
+    if enc is None:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and not stream.isatty():  # a console gets Unicode as it is
+                stream.reconfigure(encoding=enc, errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    _match_pipe_encoding()
     if argv[:1] == ["gui"]:  # everything after `gui` belongs to the app's own parser
         return int(cmd_gui(argparse.Namespace(gui_args=argv[1:]), []) or 0)
     opts, cmd = _split_cmd(argv)
