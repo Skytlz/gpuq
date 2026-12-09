@@ -12,6 +12,10 @@ imported:
 * frameworks that grab the GPU eagerly (cupy, jax, tensorflow, ...;
   ``gated_imports`` in config) - gated at import time.
 
+TensorBoard writer modules (``WATCHED``) are not gated: importing them never queues
+anything. Their ``EventFileWriter`` is patched after import so that each event file
+it opens is recorded among the job's training-curve sources (``gpuq/metrics.py``).
+
 On first gated use the process is matched against running jobs: if it (or an
 ancestor, e.g. ``gpuq run`` or a launcher) already holds a slot, it proceeds.
 Otherwise it is submitted as a new job - with estimates from ``GPUQ_VRAM`` /
@@ -36,6 +40,13 @@ _STATE = {"acquired": False, "job": None, "owned": False, "owner_pid": None, "to
           "stats_done": False, "torch_peak_mb": None}
 _LOCK = None
 
+# Modules whose EventFileWriter opens TensorBoard event files: tensorboard's is used by
+# torch.utils.tensorboard, PyTorch Lightning, the Hugging Face Trainer and Stable-Baselines3.
+WATCHED = ("tensorboard.summary.writer.event_file_writer", "tensorboardX.event_file_writer")
+# (path, pid) of event files opened before the process was in a job, noted once it joins one.
+_PENDING = []
+_PENDING_MAX = 100
+
 
 def install() -> None:
     global _INSTALLED
@@ -49,7 +60,8 @@ def install() -> None:
         targets.update(config.load().get("gated_imports") or [])
     except Exception:
         pass
-    sys.meta_path.insert(0, _Finder(targets))
+    targets.difference_update(WATCHED)  # watching a writer never queues anything
+    sys.meta_path.insert(0, _Finder(targets, WATCHED))
     if os.name == "nt" and os.environ.get("GPUQ_BREAK_INTERRUPT") == "1":
         _break_as_interrupt()
 
@@ -101,14 +113,15 @@ def _cuda_hidden() -> bool:
 
 
 class _Finder:
-    """Meta-path finder that wraps the real loader of gated modules."""
+    """Meta-path finder that wraps the real loader of gated and watched modules."""
 
-    def __init__(self, targets):
+    def __init__(self, targets, watched=()):
         self.targets = set(targets)
+        self.watched = set(watched)
         self._busy = set()
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname not in self.targets or fullname in self._busy:
+        if (fullname not in self.targets and fullname not in self.watched) or fullname in self._busy:
             return None
         self._busy.add(fullname)
         try:
@@ -129,10 +142,13 @@ class _Finder:
             return spec
         orig_exec = loader.exec_module
 
-        def exec_module(module, _orig=orig_exec, _name=fullname):
+        def exec_module(module, _orig=orig_exec, _name=fullname, _watched=fullname in self.watched):
             if _name == "torch":
                 _orig(module)
                 _safe(_patch_torch)
+            elif _watched:
+                _orig(module)
+                _safe(_watch_writer, module)
             else:
                 acquire("import %s" % _name)
                 _orig(module)
@@ -213,6 +229,86 @@ def _torch_exit_stats() -> None:
         _STATE["torch_peak_mb"] = stats["max_reserved_mb"]
 
 
+# ------------------------------------------------- TensorBoard event files
+# Each event file a watched writer opens is noted in the job's metrics sources, so gpuq
+# can show the job's training curves. The writer itself is left alone: its __init__ runs
+# first and unchanged (its exceptions reach the program as before), and noting the file
+# can't fail.
+
+
+def _watch_writer(module) -> None:
+    """Wrap ``module.EventFileWriter.__init__`` (at most once per class)."""
+    cls = getattr(module, "EventFileWriter", None)
+    init = getattr(cls, "__init__", None)
+    if not isinstance(cls, type) or init is None or getattr(init, "_gpuq", False):
+        return
+    import functools
+    import time
+
+    @functools.wraps(init)
+    def __init__(self, *args, **kwargs):
+        t0 = time.time()
+        init(self, *args, **kwargs)
+        _safe(_writer_opened, self, args, kwargs, t0)
+
+    __init__._gpuq = True
+    cls.__init__ = __init__
+
+
+def _writer_opened(writer, args, kwargs, t0) -> None:
+    path = getattr(writer, "_file_name", None)  # tensorboard
+    if not path:  # tensorboardX: its EventsWriter names the file
+        path = getattr(getattr(writer, "_ev_writer", None), "_file_name", None)
+    if not path:
+        logdir = args[0] if args else kwargs.get("logdir", getattr(writer, "_logdir", None))
+        path = _new_event_file(logdir, t0)
+    if not path:
+        return
+    path = os.fspath(path)
+    if not isinstance(path, str) or "://" in path:  # a remote file system (gs://, s3://): gpuq can't read it
+        return
+    path = os.path.abspath(path)
+    job = os.environ.get("GPUQ_JOB_ID") or _STATE["job"]
+    if job:
+        from . import metrics
+
+        metrics.note_source(job, "tb", path, pid=os.getpid())
+    elif len(_PENDING) < _PENDING_MAX:  # not in a job yet: maybe once the guard queues this process
+        _PENDING.append((path, os.getpid()))
+
+
+def _new_event_file(logdir, t0):
+    """The event file this process's writer just opened in ``logdir``, for a writer that
+    doesn't say. Event file names hold the writer's pid: events.out.tfevents.<time>.<host>.<pid>.<n>."""
+    if logdir is None:
+        return None
+    import glob
+
+    logdir = os.fspath(logdir)
+    best = None
+    for p in glob.glob(os.path.join(glob.escape(logdir), "events.out.tfevents.*.%d.*" % os.getpid())):
+        try:
+            mtime = os.stat(p).st_mtime
+        except OSError:
+            continue
+        # Opened just now, not left behind by an earlier process that had the same pid.
+        if mtime >= t0 - 2 and (best is None or mtime > best[0]):
+            best = (mtime, p)
+    return best[1] if best else None
+
+
+def _flush_pending(job) -> None:
+    """This process has just joined job ``job``: note the event files it opened before."""
+    items = _PENDING[:]
+    del _PENDING[: len(items)]
+    mine = [path for path, pid in items if pid == os.getpid()]  # not a forked parent's
+    if mine:
+        from . import metrics
+
+        for path in mine:
+            metrics.note_source(job, "tb", path, pid=os.getpid())
+
+
 def _env_estimates():
     from .units import parse_duration_s, parse_size_mb, parse_util
 
@@ -277,6 +373,7 @@ def _acquire_locked(reason: str) -> None:
     holder = q.holder_for(os.getpid())
     if holder is not None:
         _STATE.update(acquired=True, job=holder["id"], owned=False)
+        _safe(_flush_pending, holder["id"])
         return
 
     est = _env_estimates()
@@ -328,6 +425,7 @@ def _acquire_locked(reason: str) -> None:
     if time.time() - t0 > 2:
         client.log("job %d admitted after %s" % (jid, fmt_dur(time.time() - t0)))
     os.environ["GPUQ_JOB_ID"] = str(jid)
+    _safe(_flush_pending, jid)
     from .awake import hold
 
     awake, why_not = hold("%s (job %d) is running" % (name, jid), q.cfg)

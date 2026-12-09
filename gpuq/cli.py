@@ -55,7 +55,8 @@ def cmd_run(a, cmd: List[str]) -> int:
     )
     q.db.close()
     return run_job(cmd, name=a.name, est=est, priority=a.priority, hard_limit=a.hard_limit,
-                   wait_timeout=_opt(parse_duration_s, a.wait_timeout), log_file=a.log, now=a.now)
+                   wait_timeout=_opt(parse_duration_s, a.wait_timeout), log_file=a.log, now=a.now,
+                   tb_dirs=a.tb)
 
 
 def cmd_profile(a, cmd: List[str]) -> int:
@@ -740,6 +741,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--log", metavar="FILE", help="append the command's output to FILE (shown by the GUI)")
     r.add_argument("--now", action="store_true",
                    help="start right away, even next to running jobs; gpuq does not check that it fits")
+    r.add_argument("--tb", metavar="DIR", action="append",
+                   help="folder the command writes TensorBoard logs to, so gpuq can show its training curves "
+                        "(needed for TensorFlow and Keras; PyTorch's SummaryWriter and tensorboardX are found "
+                        "without it). Can be given more than once")
     r.set_defaults(fn=cmd_run, takes_cmd=True)
 
     pr = sub.add_parser("profile", help="measure peak VRAM, GPU saturation and runtime of a command",

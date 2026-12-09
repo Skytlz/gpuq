@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Set
 
-from . import config, procs
+from . import config, metrics, procs
 from .client import SAMPLE_EVERY_S, Queue, QueueError, drop_spec, load_spec, log, save_spec
 from .awake import hold as hold_awake
 from .energy import fmt_energy_cost
@@ -440,15 +440,24 @@ def _open_log(path: Optional[str]):
     return open(path, "ab", buffering=0)
 
 
+def _note_tb_dirs(jid: int, tb_dirs: Optional[List[str]]) -> None:
+    """``--tb DIR``: the job's TensorBoard logs are in these folders (gpuq/metrics.py). Noted
+    when the job is queued, so the note outlives this process if the job is parked and restarted."""
+    for d in tb_dirs or []:
+        metrics.note_source(jid, "tbdir", os.path.abspath(os.path.expanduser(d)))
+
+
 def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int, hard_limit: bool,
             wait_timeout: Optional[float], note: Optional[str] = None, log_file: Optional[str] = None,
-            now: bool = False) -> int:
+            now: bool = False, tb_dirs: Optional[List[str]] = None) -> int:
     """Queue ``cmd``, wait for a slot, run it. ``now``: start right away, even next to
-    running jobs and whether or not it fits (``gpuq run --now``)."""
+    running jobs and whether or not it fits (``gpuq run --now``). ``tb_dirs``: folders the
+    command writes TensorBoard logs to (``gpuq run --tb``)."""
     q = Queue()
     holder = q.holder_for(os.getpid())
     if holder is not None:
         log("already inside job %d; running directly within its slot" % holder["id"])
+        _note_tb_dirs(holder["id"], tb_dirs)
         return _exit_status(subprocess.call(cmd))
 
     name = name or default_name(cmd)
@@ -458,6 +467,7 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         time_s=est.time_s, exclusive=est.exclusive, priority=priority, note=note,
         log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
     )
+    _note_tb_dirs(jid, tb_dirs)
     log("job %d (%s) queued: %s" % (jid, name, est.describe()))
     try:  # what it takes to restart the job if this process ends before it runs
         save_spec(jid, {"argv": list(cmd), "cwd": os.getcwd(), "env": dict(os.environ),
