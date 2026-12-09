@@ -6,11 +6,13 @@ programs run as real processes with the guard installed, against a scratch GPUQ_
 The reader's event files are made by a small encoder below (valid for TensorBoard too).
 """
 
+import contextlib
 import glob
 import io
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import struct
@@ -27,7 +29,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_integration as ti  # noqa: E402  (scratch GPUQ_HOME, fake GPU and torch)
 
-from gpuq import curves, guard, metrics  # noqa: E402  (test_integration puts the checkout on sys.path)
+from gpuq import cli, curves, guard, metrics  # noqa: E402  (test_integration puts the checkout on sys.path)
 
 WINDOWS = os.name == "nt"
 
@@ -1591,6 +1593,376 @@ class RealFile(ReaderBase):
         self.assertAlmostEqual(c.summary("episode/return_mean").last_value, 130.8, places=1)
         self.assertEqual(c.last_step, 200015872)
         self.assertLess(took, 2.0)  # about 0.1 s here; generous for a busy machine
+
+    def test_cli(self):
+        from gpuq import client, db
+
+        q = client.Queue(db.DB())
+        jid = q.submit(name="sim", cmd="python train.py", source="run", vram_mb=3000, util=60, time_s=3600,
+                       exclusive=False)
+        q.db.close()
+        metrics.note_source(jid, "tb", REAL_EVENT_FILE)
+
+        def run(*args):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, COLUMNS="100"), contextlib.redirect_stdout(out):
+                rc = cli.main(["metrics", str(jid)] + list(args))
+            return rc, out.getvalue().splitlines()
+
+        rc, lines = run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[0], "job %d sim (waiting) · 1 TensorBoard file · step 200,015,872 · %s"
+                         % (jid, lines[0].rsplit(" · ", 1)[1]))
+        rows = {r[0]: r[1:] for r in (re.split(r"\s{2,}", line) for line in lines[3:])}
+        self.assertEqual(len(rows), 69)
+        self.assertEqual(rows["loss/approx_kl"][:2], ["763", "262k–200M"])
+        self.assertEqual(rows["episode/return_mean"][:3], ["720", "11.5M–200M", "130.8"])
+        rc, lines = run("loss/entropy", "--smooth", "0.6")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines[-1]), 99)  # the sparkline fills the line
+        spark = lines[-1].split()[-1]
+        self.assertTrue(set(spark) <= set(cli.SPARKS))
+        self.assertEqual(spark[-1], "▁")  # the entropy ends at its lowest
+
+
+# ------------------------------------------------------------------- gpuq metrics
+
+
+class MetricsCli(ti.Base):
+    """``gpuq metrics JOB [TAG-PATTERN ...]``, run as a program against jobs staged in a
+    scratch GPUQ_HOME through the client API."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env.update(PYTHONIOENCODING="utf-8", COLUMNS="100")
+        env = mock.patch.dict(os.environ, {"GPUQ_HOME": self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GPUQ_JOB_ID", None)
+
+    def job(self, name="train", state="done"):
+        from gpuq import client, db
+
+        q = client.Queue(db.DB(os.path.join(self.home, "queue.db")))
+        try:
+            jid = q.submit(name=name, cmd="python train.py", source="run", vram_mb=1024, util=50, time_s=60,
+                           exclusive=False)
+            with q.db.tx() as c:
+                c.execute("UPDATE jobs SET state=?, start_ts=?, end_ts=? WHERE id=?", (state, 1000.0, 2000.0, jid))
+        finally:
+            q.db.close()
+        return jid
+
+    def log_lines(self, jid, pid, *recs):
+        path = metrics.jsonl_path(jid, pid)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in recs))
+        return path
+
+    def stage(self):
+        """A job with an event file and a .jsonl file. Its tags, in the app's order (the
+        loss/ group, then the others): loss/entropy (3 down to 0.5, steps 1 to 6), loss/kl
+        (nan at step 3), Accuracy, bad (inf and nan only), lr (from the .jsonl file)."""
+        jid = self.job()
+        self.ev = os.path.join(self.tmp, "logs", "events.out.tfevents.1.host.1.0")
+        kls = (0.01, 0.02, math.nan, 0.04, 0.05)
+        write_events(self.ev, FILE_VERSION,
+                     *[event(s, 1000.0 + s, simple("loss/entropy", 3.5 - 0.5 * s), simple("loss/kl", kls[s - 1]))
+                       for s in range(1, 6)],
+                     event(2, 1002.5, simple("Accuracy", 0.5)), event(4, 1004.5, simple("Accuracy", 0.75)),
+                     event(3, 1003.0, simple("bad", math.inf)), event(4, 1004.0, simple("bad", math.nan)))
+        metrics.note_source(jid, "tb", self.ev)
+        self.log = self.log_lines(jid, 77, {"step": 6, "ts": 1006.0, "values": {"loss/entropy": 0.5, "lr": 0.001}},
+                                  {"step": 7, "ts": 1007.0, "values": {"lr": 0.0005}})
+        return jid
+
+    def metrics(self, *args):
+        return subprocess.run(ti.GPUQ + ["metrics"] + [str(a) for a in args], env=self.env, capture_output=True,
+                              encoding="utf-8", timeout=60)
+
+    def json(self, *args, rc=0):
+        r = self.metrics(*(args + ("--json",)))
+        self.assertEqual(r.returncode, rc, r.stderr)
+
+        def no_constants(name):
+            raise AssertionError("%s in the JSON" % name)
+
+        return json.loads(r.stdout, parse_constant=no_constants)
+
+    @staticmethod
+    def rows(out):
+        """The table under the header line: {tag: [the other columns]}, in order."""
+        lines = out.splitlines()
+        return [re.split(r"\s{2,}", line) for line in lines[lines.index("") + 1:]]
+
+    def test_the_table_lists_every_tag(self):
+        jid = self.stage()
+        r = self.metrics(jid)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        head = r.stdout.splitlines()[0]
+        self.assertTrue(head.startswith("job %d train (done) · 1 TensorBoard file · 1 gpuq.metrics file · step 7 · "
+                                        "updated " % jid), head)
+        self.assertEqual(self.rows(r.stdout), [
+            ["TAG", "POINTS", "STEPS", "LAST", "MIN", "MAX"],
+            ["loss/entropy", "6", "1–6", "0.5", "0.5", "3"],
+            ["loss/kl", "5", "1–5", "0.05", "0.01", "0.05"],
+            ["Accuracy", "2", "2–4", "0.75", "0.5", "0.75"],
+            ["bad", "2", "3–4", "nan", "-", "-"],
+            ["lr", "2", "6–7", "0.0005", "0.0005", "0.001"],
+        ])
+        lines = r.stdout.splitlines()  # aligned: each column starts at the same place in every row
+        for col in ("POINTS", "STEPS", "LAST", "MIN", "MAX"):
+            at = lines[2].index(col)
+            self.assertTrue(all(line[at - 2:at] == "  " and line[at] != " " for line in lines[3:]), col)
+
+    def test_patterns_glob_or_contain(self):
+        jid = self.stage()
+
+        def tags(*patterns):
+            r = self.metrics(jid, *patterns)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            rows = self.rows(r.stdout)
+            self.assertEqual(rows[0], ["TAG", "STEPS", "LAST", "MIN", "MAX", "CURVE"])
+            return [row[0] for row in rows[1:]]
+
+        self.assertEqual(tags("loss/*"), ["loss/entropy", "loss/kl"])
+        self.assertEqual(tags("?r"), ["lr"])  # a glob is over the whole tag
+        self.assertEqual(tags("[AB]*"), ["Accuracy"])  # ... upper and lower case apart
+        self.assertEqual(tags("ENTROPY"), ["loss/entropy"])  # without * ? [: contains it, in any case
+        self.assertEqual(tags("acc", "kl", "loss/k*"), ["loss/kl", "Accuracy"])  # each once, in the app's order
+        r = self.metrics(jid, "LOSS/*", "entropy")  # one of them matches nothing
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual([row[0] for row in self.rows(r.stdout)[1:]], ["loss/entropy"])
+        self.assertEqual(r.stderr, "gpuq metrics: no tag matches 'LOSS/*'\n")
+
+    def test_each_tag_gets_a_sparkline(self):
+        jid = self.stage()
+        r = self.metrics(jid, "loss", "bad")
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[3].split()[-1], "█▇▅▄▂▁")  # one character a point: 3 down to 0.5
+        self.assertTrue(lines[4].endswith("  ▁▃ ▆█"), lines[4])  # the nan: a space
+        self.assertTrue(lines[5].endswith("  -"), lines[5])  # nothing finite: no line
+        # Smoothed (the numbers stay the raw ones).
+        r = self.metrics(jid, "loss/kl", "--smooth", "0.9")
+        head, row = r.stdout.splitlines()[2:]
+        self.assertTrue(head.endswith("  CURVE (smoothed 0.9)"), head)
+        self.assertEqual(re.split(r"\s{2,}", row)[:5], ["loss/kl", "1–5", "0.05", "0.01", "0.05"])
+        kl = [f32(v) for v in (0.01, 0.02, math.nan, 0.04, 0.05)]  # (as stored in the event file)
+        self.assertEqual(row.split("  ")[-1], cli.sparkline(curves.smooth(kl, 0.9), 10))
+
+    def test_a_sparkline_fits_the_terminal(self):
+        jid = self.job()
+        self.log_lines(jid, 1, *[{"step": s, "ts": 1000.0 + s, "values": {"long": math.sin(s / 50)}}
+                                 for s in range(1000)])
+        for columns, width in (("100", 100), ("60", 60), ("250", 250)):
+            self.env["COLUMNS"] = columns
+            line = self.metrics(jid, "long").stdout.splitlines()[-1]
+            self.assertEqual(len(line), width - 1, line)
+        self.env["COLUMNS"] = "30"  # too narrow: 10 characters still
+        self.assertEqual(len(self.metrics(jid, "long").stdout.splitlines()[-1].split()[-1]), 10)
+        del self.env["COLUMNS"]  # not a terminal (a pipe here): 100 columns
+        self.assertEqual(len(self.metrics(jid, "long").stdout.splitlines()[-1]), 99)
+
+    def test_no_match(self):
+        jid = self.stage()
+        r = self.metrics(jid, "entropie")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr, "gpuq metrics: no tag of job %d train (done) matches 'entropie'. "
+                                   "Close: loss/entropy\n" % jid)
+        r = self.metrics(jid, "zzz*", "qqq")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("matches 'zzz*' or 'qqq'. Its tags: loss/entropy, loss/kl, Accuracy, bad, lr\n", r.stderr)
+        self.assertEqual(self.json(jid, "zzz*", rc=1)["tags"], {})  # --json: the JSON still
+
+    def test_json_without_patterns(self):
+        jid = self.stage()
+        got = self.json(jid)
+        self.assertEqual(list(got), ["job", "sources", "last_step", "last_update", "tags"])
+        self.assertEqual(got["job"], {"id": jid, "name": "train", "state": "done", "start_ts": 1000.0,
+                                      "end_ts": 2000.0})
+        self.assertEqual(got["sources"], [
+            {"kind": "tb", "path": self.ev, "label": "", "exists": True, "points": 14},
+            {"kind": "jsonl", "path": self.log, "label": "", "exists": True, "points": 3},
+        ])
+        self.assertEqual((got["last_step"], got["last_update"]), (7, 1007.0))
+        self.assertEqual(list(got["tags"]), ["loss/entropy", "loss/kl", "Accuracy", "bad", "lr"])
+        self.assertEqual(got["tags"]["loss/entropy"], {"count": 6, "first_step": 1, "last_step": 6, "last": 0.5,
+                                                       "min": 0.5, "max": 3.0})
+        self.assertEqual(got["tags"]["bad"], {"count": 2, "first_step": 3, "last_step": 4, "last": None,
+                                              "min": None, "max": None})  # inf and nan: null
+        kl = got["tags"]["loss/kl"]
+        self.assertAlmostEqual(kl["min"], 0.01)  # (float32)
+        self.assertNotIn("points", kl)
+
+    def test_json_with_patterns(self):
+        jid = self.stage()
+        got = self.json(jid, "loss/*", "lr")
+        self.assertEqual(list(got), ["job", "sources", "last_step", "last_update", "patterns", "smoothing",
+                                     "max_points", "point_fields", "tags"])
+        self.assertEqual((got["patterns"], got["smoothing"], got["max_points"], got["point_fields"]),
+                         (["loss/*", "lr"], 0.0, 500, ["step", "value", "wall_time"]))
+        self.assertEqual(list(got["tags"]), ["loss/entropy", "loss/kl", "lr"])
+        self.assertEqual(got["tags"]["lr"], {"count": 2, "first_step": 6, "last_step": 7, "last": 0.0005, "min": 0.0005,
+                                             "max": 0.001, "points": [[6, 0.001, 1006.0], [7, 0.0005, 1007.0]]})
+        kl = got["tags"]["loss/kl"]["points"]
+        self.assertEqual([p[0] for p in kl], [1, 2, 3, 4, 5])
+        self.assertEqual(kl[2], [3, None, 1003.0])  # nan: null
+        self.assertEqual(got["tags"]["loss/entropy"]["points"][-1], [6, 0.5, 1006.0])
+        # One point a line, for people and Claude sessions reading it.
+        out = self.metrics(jid, "lr", "--json").stdout
+        self.assertIn('\n        [6, 0.001, 1006.0],\n        [7, 0.0005, 1007.0]\n', out)
+
+    def test_json_points_are_downsampled_with_the_first_and_last(self):
+        jid = self.job()
+        self.log_lines(jid, 1, *[{"step": 10 * s, "ts": 1000.0 + s, "values": {"long": s * 0.5}} for s in range(1000)])
+        every = [10 * s for s in range(1000)]
+
+        def steps(*args):
+            return [p[0] for p in self.json(jid, "long", *args)["tags"]["long"]["points"]]
+
+        got = steps()  # 500 by default
+        self.assertEqual(len(got), 500)
+        self.assertEqual((got[0], got[-1]), (0, 9990))
+        self.assertEqual(steps("--max-points", "10"), curves.downsample(every, 10))
+        self.assertEqual(steps("--max-points", "2"), [0, 9990])
+        self.assertEqual(steps("--max-points", "0"), every)  # all
+        self.assertEqual(steps("--max-points", "5000"), every)
+        r = self.metrics(jid, "long", "--max-points", "-1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--max-points", r.stderr)
+
+    def test_json_smoothed_values(self):
+        jid = self.stage()
+        got = self.json(jid, "loss/kl", "--smooth", "0.6")
+        self.assertEqual((got["smoothing"], got["point_fields"]), (0.6, ["step", "value", "smoothed", "wall_time"]))
+        pts = got["tags"]["loss/kl"]["points"]
+        self.assertEqual([len(p) for p in pts], [4] * 5)
+        raw = [math.nan if p[1] is None else p[1] for p in pts]
+        want = [None if math.isnan(v) else v for v in curves.smooth(raw, 0.6)]
+        self.assertEqual([p[2] for p in pts], want)
+        self.assertIsNone(pts[2][2])
+        # Smoothed over all the points, then downsampled.
+        long = self.job()
+        vals = [math.sin(s / 9) + (s % 7) * 0.1 for s in range(300)]
+        self.log_lines(long, 1, *[{"step": s, "ts": 1000.0 + s, "values": {"long": v}} for s, v in enumerate(vals)])
+        pts = self.json(long, "long", "--smooth", "0.9", "--max-points", "7")["tags"]["long"]["points"]
+        smoothed = curves.smooth(vals, 0.9)
+        self.assertEqual([p[2] for p in pts], [smoothed[p[0]] for p in pts])
+        self.assertEqual([p[0] for p in pts], curves.downsample(list(range(300)), 7))
+        for bad in ("1", "-0.1", "nan", "x"):
+            r = self.metrics(long, "long", "--smooth", bad)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--smooth: a weight from 0 to 0.999", r.stderr)
+
+    def test_a_missing_file_is_flagged(self):
+        jid = self.stage()
+        gone = os.path.join(self.tmp, "logs", "events.out.tfevents.2.host.1.0")
+        metrics.note_source(jid, "tb", gone)
+        r = self.metrics(jid)
+        self.assertEqual(r.returncode, 0)
+        lines = r.stdout.splitlines()
+        self.assertIn(" · 2 TensorBoard files (1 not found) · 1 gpuq.metrics file · step 7 · ", lines[0])
+        self.assertEqual(lines[1], "  not found: %s" % gone)
+        self.assertEqual(len(self.rows(r.stdout)), 6)  # the others' tags are there
+        self.assertEqual(self.json(jid)["sources"][1], {"kind": "tb", "path": gone, "label": "", "exists": False,
+                                                        "points": 0})
+
+    def test_nothing_recorded_yet(self):
+        jid = self.job(state="running")
+        gone = os.path.join(self.tmp, "logs", "events.out.tfevents.1.host.1.0")
+        metrics.note_source(jid, "tb", gone)
+        r = self.metrics(jid)
+        self.assertEqual((r.returncode, r.stdout), (0, "job %d train (running) · 1 TensorBoard file (not found) · "
+                                                       "nothing recorded yet\n  not found: %s\n" % (jid, gone)))
+        r = self.metrics(jid, "loss")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr, "gpuq metrics: job %d train (running) has recorded nothing yet\n" % jid)
+
+    def test_a_job_without_curves(self):
+        jid = self.job(name="plain")
+        for args in ((), ("loss",)):
+            r = self.metrics(jid, *args)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            self.assertTrue(r.stdout.startswith("job %d plain (done) has no training curves.\n" % jid), r.stdout)
+            for how in ("SummaryWriter", "found on their own", "gpuq run --tb DIR", "gpuq.metrics.log("):
+                self.assertIn(how, r.stdout)
+        got = self.json(jid)
+        self.assertEqual((got["sources"], got["tags"], got["last_step"]), ([], {}, None))
+        self.assertEqual(self.json(jid, "loss")["tags"], {})
+        running = self.job(name="early", state="running")  # its files may just not be there yet
+        self.assertTrue(self.metrics(running).stdout.startswith(
+            "job %d early (running) has no training curves yet.\n" % running))
+
+    def test_an_unknown_job(self):
+        self.job()
+        for args in ((), ("--json",), ("loss",)):
+            r = self.metrics(99, *args)
+            self.assertEqual((r.returncode, r.stdout), (2, ""))
+            self.assertIn("no job 99", r.stderr)
+
+
+def f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+class MetricsHelpers(unittest.TestCase):
+    """gpuq metrics' helpers: in-process, and without GTK (as on a computer without it)."""
+
+    def test_no_gtk_needed(self):
+        code = ("import sys; sys.modules['gi'] = None; from gpuq import cli; "
+                "print(cli.fmt_steps(262144, 200015872), cli.sparkline([1.0, 2.0], 9))")
+        r = subprocess.run([sys.executable, "-c", code], cwd=ti.ROOT, capture_output=True, encoding="utf-8",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "262k–200M ▁█\n", ""))
+
+    def test_steps(self):
+        from gpuq.cli import fmt_step, fmt_steps
+
+        for n, s in ((0, "0"), (7, "7"), (1500, "1,500"), (9999, "9,999"), (10000, "10k"), (12345, "12.3k"),
+                     (99999, "100k"), (262144, "262k"), (1234567, "1.23M"), (200015872, "200M"),
+                     (3 * 10**12, "3T"), (-262144, "−262k")):
+            self.assertEqual(fmt_step(n), s, n)
+        self.assertEqual(fmt_steps(1, 6), "1–6")
+        self.assertEqual(fmt_steps(5, 5), "5")
+        self.assertEqual(fmt_steps(262144, 200015872), "262k–200M")
+        self.assertEqual(fmt_steps(262144, 262200), "262,144–262,200")  # too close for the short form
+
+    def test_sparkline(self):
+        from gpuq.cli import sparkline
+
+        self.assertEqual(sparkline([0, 1, 2, 3, 4, 5, 6, 7], 8), "▁▂▃▄▅▆▇█")
+        self.assertEqual(sparkline([0, 1, 2, 3, 4, 5, 6, 7], 20), "▁▂▃▄▅▆▇█")  # never stretched
+        self.assertEqual(sparkline([0, 1, 2, 3, 4, 5, 6, 7], 4), "▁▃▆█")  # means of 0,1 / 2,3 / ...
+        self.assertEqual(sparkline([0, 1, 2, 3, 4, 5, 6], 3), "▁▄█")  # shares of 2, 2 and 3 values
+        self.assertEqual(sparkline([2.0, 2.0, 2.0], 9), "▄▄▄")  # flat: in the middle
+        self.assertEqual(sparkline([1.0, math.nan, 3.0, math.inf, 2.0], 9), "▁ █ ▅")  # not finite: a space
+        self.assertEqual(sparkline([math.nan, 4.0, math.nan, 6.0], 2), "▁█")  # left out of the means
+        self.assertEqual(sparkline([math.nan, -math.inf], 9), "  ")
+        self.assertEqual(sparkline([-1e308, 1e308, 1e308, -1e308], 4), "▁██▁")  # no overflow
+        self.assertEqual(sparkline([], 9), "")
+        self.assertEqual(sparkline([1.0, 2.0], 0), "")
+
+    def test_match_tags(self):
+        from gpuq.cli import _match_tags
+
+        tags = ["loss/entropy", "loss/kl", "Accuracy", "lr", "eval[0]/acc"]
+        self.assertEqual(_match_tags(tags, ["loss/*"]), (["loss/entropy", "loss/kl"], []))
+        self.assertEqual(_match_tags(tags, ["Loss/*", "ACC"]), (["Accuracy", "eval[0]/acc"], ["Loss/*"]))
+        self.assertEqual(_match_tags(tags, ["eval[[]0]*"]), (["eval[0]/acc"], []))  # [ itself, in a glob
+        self.assertEqual(_match_tags(tags, ["*"]), (tags, []))
+        self.assertEqual(_match_tags(tags, ["y", "lr"]), (["loss/entropy", "Accuracy", "lr"], []))
+
+    def test_json_points_one_a_line(self):
+        from gpuq.cli import _json_rows
+
+        data = {"points": [[1, 2.5, None, -3e-05], [2, None, True, 0]], "strings": ["a[\n1, 2\n]", "[ 1 ]"],
+                "empty": [], "nested": {"x": [1]}}
+        text = _json_rows(json.dumps(data, indent=2, ensure_ascii=False))
+        self.assertEqual(json.loads(text), data)
+        self.assertIn('"points": [\n    [1, 2.5, null, -3e-05],\n    [2, null, true, 0]\n  ],', text)
+        self.assertIn('"x": [1]', text)
 
 
 if __name__ == "__main__":

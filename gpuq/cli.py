@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -188,6 +191,231 @@ def cmd_history(a, _cmd) -> int:
             "-" if r["exit_code"] is None else r["exit_code"],
             "-" if r["energy_j"] is None else fmt_energy_cost(r["energy_j"], cfg, " "),
             r["source"] + ("*" if r["claude"] else "")))
+    return 0
+
+
+# ------------------------------------------------------------------ metrics
+
+SPARKS = "▁▂▃▄▅▆▇█"
+
+NO_CURVES = """\
+gpuq finds a job's training curves in the files it writes while it runs:
+  - TensorBoard logs of a SummaryWriter (PyTorch, tensorboardX, Lightning, Hugging Face
+    Trainer, ...) inside a gpuq job: found on their own
+  - TensorFlow and Keras TensorBoard logs: run the job with `gpuq run --tb DIR` (the folder
+    it logs to)
+  - numbers the script sends itself with gpuq.metrics.log(step, {"loss": loss})"""
+
+
+def _finite(v):
+    """``v``, or None if it isn't a finite number (JSON has no NaN or Infinity)."""
+    return v if v is not None and math.isfinite(v) else None
+
+
+def _match_tags(tags: List[str], patterns: List[str]) -> Tuple[List[str], List[str]]:
+    """The tags that match any of ``patterns`` (in the order of ``tags``), and the patterns
+    that match none. A pattern with * ? or [ is a glob over the whole tag, case-sensitive
+    like TensorBoard's tags; any other matches the tags that contain it, in any case (like
+    the filter of the app's Training section)."""
+    hits = set()
+    unmatched = []
+    for pat in patterns:
+        if any(c in pat for c in "*?["):
+            found = {t for t in tags if fnmatch.fnmatchcase(t, pat)}
+        else:
+            low = pat.lower()
+            found = {t for t in tags if low in t.lower()}
+        if not found:
+            unmatched.append(pat)
+        hits |= found
+    return [t for t in tags if t in hits], unmatched
+
+
+def _close_tags(tags: List[str], patterns: List[str]) -> List[str]:
+    """A few tags that look like ``patterns`` (for a pattern that matches nothing)."""
+    import difflib
+
+    by_lower = {}
+    for t in tags:
+        by_lower.setdefault(t.lower(), t)
+    out: List[str] = []
+    for pat in patterns:
+        for low in difflib.get_close_matches(pat.lower(), list(by_lower), n=5, cutoff=0.6):
+            if by_lower[low] not in out:
+                out.append(by_lower[low])
+    return out[:5]
+
+
+def fmt_step(n: int) -> str:
+    """A step in few characters, as the app's step axis labels them: 1,500, 262k, 200M."""
+    from .gui.timeseries import fmt_tick
+
+    a = abs(n)
+    if a < 10000:
+        return fmt_tick(n, 1, a)
+    unit = 10 ** (len(str(a)) - 3)  # three significant digits
+    return fmt_tick(round(n / unit) * unit, unit, a)
+
+
+def fmt_steps(first: int, last: int) -> str:
+    """A tag's steps, first to last: "262k–200M"."""
+    from .gui.timeseries import fmt_count
+
+    a, b = fmt_step(first), fmt_step(last)
+    if first == last:
+        return a
+    if a == b:  # too close together for the short form
+        a, b = fmt_count(first), fmt_count(last)
+    return "%s–%s" % (a, b)
+
+
+def sparkline(values, width: int) -> str:
+    """``values`` as at most ``width`` characters from ▁ (their lowest) to █ (highest).
+    With more values than characters, each character shows the mean of its share of them:
+    picking one value per character would make a noisy curve's line depend on which ones
+    were picked. Non-finite values are left out; a character with none is a space."""
+    n = len(values)
+    cols = min(n, max(width, 0))
+    means: List[Optional[float]] = []
+    for i in range(cols):
+        part = [v for v in values[i * n // cols:(i + 1) * n // cols] if math.isfinite(v)]
+        means.append(math.fsum(v / len(part) for v in part) if part else None)  # (can't overflow)
+    finite = [m for m in means if m is not None]
+    if not finite:
+        return " " * cols
+    lo, hi = min(finite) / 2, max(finite) / 2  # halved: hi - lo can't overflow
+    out = []
+    for m in means:
+        if m is None:
+            out.append(" ")
+        elif hi == lo:  # a flat line: in the middle
+            out.append(SPARKS[3])
+        else:
+            out.append(SPARKS[round((m / 2 - lo) / (hi - lo) * (len(SPARKS) - 1))])
+    return "".join(out)
+
+
+def _columns(head: Tuple[str, ...], rows: List[Tuple[str, ...]]) -> List[int]:
+    return [max(len(r[i]) for r in [head] + rows) for i in range(len(head))]
+
+
+def _table(head: Tuple[str, ...], rows: List[Tuple[str, ...]], widths: Optional[List[int]] = None) -> str:
+    widths = widths or _columns(head, rows)
+    return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in [head] + rows)
+
+
+def _json_rows(text: str) -> str:
+    """json.dumps(indent=2) output with each innermost array of numbers on one line: a
+    point is ``[262144, 1.37, 1796766900.5]``, not five lines. (Safe: a JSON string never
+    holds a raw newline, and the arrays matched hold no strings.)"""
+    return re.sub(r'\[\n([^\[\]{}"]*)\n\s*\]',
+                  lambda m: "[" + ", ".join(x.strip() for x in m.group(1).split(",")) + "]", text)
+
+
+def cmd_metrics(a, _cmd) -> int:
+    from .curves import Curves, downsample, smooth
+    from .db import DB
+    from .gui.timeseries import fmt_count, fmt_value, group_tags, training_summary
+
+    db = DB()
+    try:
+        row = db.job(a.job)
+    finally:
+        db.close()
+    if row is None:
+        print("gpuq metrics: no job %d (`gpuq status` and `gpuq history` list the jobs)" % a.job, file=sys.stderr)
+        return 2
+    job = {k: row[k] for k in ("id", "name", "state", "start_ts", "end_ts")}
+    c = Curves(a.job, row["start_ts"], row["end_ts"])
+    c.refresh()
+    snap = c.snapshot()
+    sources = snap.sources()
+    tags = [t for _group, group in group_tags(snap.tags()) for t in group]  # in the app's order
+    title = "job %d%s (%s)" % (row["id"], " " + row["name"] if row["name"] else "", row["state"])
+
+    shown, unmatched = _match_tags(tags, a.patterns) if a.patterns else (tags, [])
+    no_match = bool(sources and a.patterns and not shown)  # exit 1 (no files at all: a message, exit 0)
+
+    def note() -> None:
+        """Say on stderr which patterns matched nothing."""
+        if not (sources and unmatched):
+            return
+        sys.stdout.flush()  # after the output, also when both go to one pipe
+        if shown:
+            print("gpuq metrics: no tag matches %s" % " or ".join(repr(p) for p in unmatched), file=sys.stderr)
+        elif not tags:
+            print("gpuq metrics: %s has recorded nothing yet" % title, file=sys.stderr)
+        else:
+            close = _close_tags(tags, unmatched)
+            if close:
+                hint = "Close: " + ", ".join(close)
+            else:
+                hint = "Its tags: " + ", ".join(tags[:5])
+                if len(tags) > 5:
+                    hint += ", ... (%d in all; `gpuq metrics %d` lists them)" % (len(tags), row["id"])
+            print("gpuq metrics: no tag of %s matches %s. %s" % (title, " or ".join(repr(p) for p in unmatched), hint),
+                  file=sys.stderr)
+
+    def summary(tag) -> dict:
+        s = snap.summary(tag)
+        return {"count": s.count, "first_step": s.first_step, "last_step": s.last_step,
+                "last": _finite(s.last_value), "min": _finite(s.min), "max": _finite(s.max)}
+
+    if a.json:
+        out = {"job": job,
+               "sources": [{"kind": s.kind, "path": s.path, "label": s.label, "exists": s.exists, "points": s.points}
+                           for s in sources],
+               "last_step": snap.last_step,
+               "last_update": _finite(snap.last_wall) or None}  # (0: lines of a .jsonl file without a time)
+        if a.patterns:
+            out.update(patterns=a.patterns, smoothing=a.smooth, max_points=a.max_points,
+                       point_fields=["step", "value", "smoothed", "wall_time"] if a.smooth
+                       else ["step", "value", "wall_time"])
+        out["tags"] = {}
+        for tag in shown:
+            out["tags"][tag] = d = summary(tag)
+            if not a.patterns:
+                continue
+            pts = snap.series(tag)
+            sm = smooth([p[1] for p in pts], a.smooth) if a.smooth else None
+            keep = downsample(range(len(pts)), a.max_points) if a.max_points else range(len(pts))
+            d["points"] = [[pts[i][0], _finite(pts[i][1])] + ([] if sm is None else [_finite(sm[i])])
+                           + [_finite(pts[i][2])] for i in keep]
+        print(_json_rows(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False)))
+        note()
+        return 1 if no_match else 0
+
+    if not sources:
+        print("%s has no training curves%s.\n%s" % (
+            title, " yet" if row["state"] in ("waiting", "running") else "", NO_CURVES))
+        return 0
+    if no_match:
+        note()
+        return 1
+    lines = ["%s · %s" % (title, training_summary(sources, snap.last_step, snap.last_wall))]
+    lines += ["  not found: %s" % s.path for s in sources if not s.exists]
+    if not shown:  # (no patterns: nothing recorded yet, as the line above says)
+        print("\n".join(lines))
+        return 0
+    lines.append("")
+
+    def numbers(tag) -> Tuple[str, ...]:
+        s = snap.summary(tag)
+        return (fmt_steps(s.first_step, s.last_step), fmt_value(s.last_value),
+                "-" if s.min is None else fmt_value(s.min), "-" if s.max is None else fmt_value(s.max))
+
+    if not a.patterns:
+        lines.append(_table(("TAG", "POINTS", "STEPS", "LAST", "MIN", "MAX"),
+                            [(t, fmt_count(snap.summary(t).count)) + numbers(t) for t in shown]))
+    else:
+        head = ("TAG", "STEPS", "LAST", "MIN", "MAX", "CURVE" + (" (smoothed %g)" % a.smooth if a.smooth else ""))
+        rows = [(t,) + numbers(t) for t in shown]
+        widths = _columns(head[:-1], rows)
+        room = shutil.get_terminal_size((100, 24)).columns - 1 - sum(w + 2 for w in widths)
+        rows = [r + (sparkline(smooth([p[1] for p in snap.series(r[0])], a.smooth), max(room, 10)),) for r in rows]
+        lines.append(_table(head, rows, widths + [0]))
+    print("\n".join(lines))
+    note()
     return 0
 
 
@@ -716,6 +944,28 @@ def cmd_doctor(a, _cmd) -> int:
 # -------------------------------------------------------------------- parser
 
 
+def _smoothing(text: str) -> float:
+    from .curves import MAX_SMOOTHING
+
+    try:
+        w = float(text)
+    except ValueError:
+        w = math.nan
+    if not 0 <= w <= MAX_SMOOTHING:
+        raise argparse.ArgumentTypeError("a weight from 0 to %g, not %r" % (MAX_SMOOTHING, text))
+    return w
+
+
+def _max_points(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise argparse.ArgumentTypeError("a number of points (0 = all), not %r" % text)
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gpuq",
@@ -769,6 +1019,35 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("-n", type=int, default=20)
     h.add_argument("--json", action="store_true")
     h.set_defaults(fn=cmd_history)
+
+    m = sub.add_parser("metrics", help="a job's training curves (loss, entropy, ...)",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,  # (the examples' lines)
+                       description="Show the training curves of a job: the scalars it logs with a TensorBoard\n"
+                                   "SummaryWriter (found on its own), to a `gpuq run --tb DIR` folder, or with\n"
+                                   "gpuq.metrics.log(). Without TAG-PATTERN: every tag, with its number of\n"
+                                   "points, steps, last value, lowest and highest. With patterns: the matching\n"
+                                   "tags, each with a sparkline of its curve.",
+                       epilog="examples:\n"
+                              "  gpuq metrics 12                                  every tag of job 12\n"
+                              "  gpuq metrics 12 'loss/*' entropy --smooth 0.6    the loss/ tags and any with \"entropy\"\n"
+                              "  gpuq metrics 12 loss/approx_kl --json --max-points 100\n"
+                              "                                                   one tag's points, for a script")
+    m.add_argument("job", type=int, metavar="JOB", help="job id (as in `gpuq status` and `gpuq history`)")
+    m.add_argument("patterns", nargs="*", metavar="TAG-PATTERN",
+                   help="tags to show. With * ? or [ a pattern is matched against the whole tag, upper and lower "
+                        "case apart ('loss/*'); without, it picks every tag that contains it, in any case (entropy)")
+    m.add_argument("--smooth", type=_smoothing, default=0.0, metavar="W",
+                   help="TensorBoard's smoothing for the sparklines and the --json points: a weight from 0 (raw "
+                        "values, the default) to 0.999; TensorBoard starts at 0.6")
+    m.add_argument("--max-points", type=_max_points, default=500, metavar="N",
+                   help="--json with patterns: at most N points per tag, evenly spread, always with the first and "
+                        "the last (default 500; 0 = all)")
+    m.add_argument("--json", action="store_true",
+                   help="machine-readable output: the job, its files (\"sources\") and a summary of each tag "
+                        "(\"tags\": count, first_step, last_step, last, min, max). With patterns, only the matching "
+                        "tags, each with its \"points\": [step, value, wall_time], or [step, value, smoothed, "
+                        "wall_time] with --smooth (\"point_fields\" names them). Values that aren't finite are null")
+    m.set_defaults(fn=cmd_metrics)
 
     en = sub.add_parser("energy", help="GPU energy and its cost, per day",
                         description="GPU energy per day, all of it and the part jobs used, with its cost at "
