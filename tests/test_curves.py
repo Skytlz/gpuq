@@ -1295,6 +1295,283 @@ class Helpers(unittest.TestCase):
         self.assertAlmostEqual(big[1], (0.999 * 0.001 + 0.001 * 2) / (1 - 0.999 ** 2))
 
 
+class TrainingHelpers(unittest.TestCase):
+    """The app's helpers for Job details → Training that need no GTK (gpuq/gui/timeseries.py)."""
+
+    def setUp(self):
+        from gpuq.gui import timeseries
+
+        self.ts = timeseries
+
+    def test_tags_grouped_as_tensorboard_does(self):
+        group = self.ts.group_tags
+        tags = ["Loss/b", "actions/build", "fps", "loss", "loss/a", "loss/b/c", "steps", "x/", "/y"]
+        self.assertEqual(group(tags), [
+            ("actions", ["actions/build"]),
+            ("Loss", ["Loss/b"]),  # by name, case aside
+            ("loss", ["loss", "loss/a", "loss/b/c"]),  # by the part before the first "/"; "loss" joins its group
+            ("x", ["x/"]),
+            ("", ["fps", "steps", "/y"]),  # the tags without a group of their own: one group, last
+        ])
+        self.assertEqual(group(["kl", "lr"]), [("", ["kl", "lr"])])
+        self.assertEqual(group([]), [])
+        self.assertEqual([self.ts.group_title(g, 2) for g in ("loss", "")], ["loss", "Other"])
+        self.assertEqual(self.ts.group_title("", 1), "All")
+
+    def test_tick_labels(self):
+        tick = self.ts.fmt_tick
+        # steps: compact from 10,000 up, the same style for a whole axis
+        self.assertEqual([tick(v, 50e6, 200e6) for v in (0, 50e6, 100e6, 150e6, 200e6)], ["0", "50M", "100M", "150M", "200M"])
+        self.assertEqual([tick(v, 250e3, 1.25e6) for v in (250e3, 1e6, 1.25e6)], ["250k", "1M", "1.25M"])
+        self.assertEqual([tick(v, 500, 10000) for v in (1500, 10000)], ["1.5k", "10k"])
+        self.assertEqual([tick(v, 2.5e9, 1e10) for v in (2.5e9, 1e10)], ["2.5B", "10B"])
+        self.assertEqual([tick(v, 2000, 8000) for v in (2000, 8000)], ["2,000", "8,000"])  # in full below 10,000
+        self.assertEqual(tick(10000.5, 0.5, 10001), "10,000.5")  # compact would show 10k for every tick
+        # values
+        self.assertEqual([tick(v, 0.25, 1) for v in (0.25, 0.5, 1)], ["0.25", "0.5", "1"])
+        self.assertEqual(tick(0.30000000000000004, 0.1, 0.5), "0.3")
+        self.assertEqual([tick(v, 5e-5, 1.5e-4) for v in (5e-5, 1e-4, 1.5e-4)], ["5e-5", "1e-4", "1.5e-4"])
+        self.assertEqual(tick(-0.5, 0.5, 1), "−0.5")
+        self.assertEqual(tick(-20000, 10000, 20000), "−20k")
+
+    def test_values_in_readouts(self):
+        v = self.ts.fmt_value
+        self.assertEqual([v(x) for x in (763.0, 200015872.0, 1.3712, 0.0047, 12345.6, 3.2e-5, -0.25, 0.0)],
+                         ["763", "200,015,872", "1.371", "0.0047", "12,346", "3.2e-5", "−0.25", "0"])
+        self.assertEqual([v(x) for x in (math.nan, math.inf, -math.inf)], ["nan", "inf", "−inf"])
+        self.assertEqual(self.ts.fmt_count(120000000), "120,000,000")
+
+    def test_summary_line(self):
+        S = curves.SourceState
+        now = time.mktime((2026, 12, 9, 15, 0, 0, 0, 0, -1))
+        tb = S("tb", "/a/events.out.tfevents.1", "", True, 10)
+        self.assertEqual(self.ts.training_summary([tb], 200015872, now - 180, now),
+                         "1 TensorBoard file · step 200,015,872 · updated 3 min ago")
+        gone = S("tb", "/b/events.out.tfevents.2", "", False, 0)
+        js = S("jsonl", "/h/metrics/3.9.jsonl", "", True, 5)
+        self.assertEqual(self.ts.training_summary([tb, gone, js], 12, now - 1, now),
+                         "2 TensorBoard files (1 not found) · 1 gpuq.metrics file · step 12 · updated just now")
+        self.assertEqual(self.ts.training_summary([gone], None, None, now), "1 TensorBoard file (not found) · nothing recorded yet")
+
+    def test_smoothing_carries_on_as_points_come(self):
+        import random
+
+        rng = random.Random(5)
+        for trial in range(200):
+            n = rng.randint(0, 40)
+            flat = trial % 4 == 0  # a stretch of one value: smooth() leaves it as it is
+            vals = [2.0 if flat and i < n // 2 else (math.nan if rng.random() < 0.05 else rng.gauss(0, 1))
+                    for i in range(n)]
+            pts = tuple((i * 10, v, 0.0) for i, v in enumerate(vals))
+            w = rng.choice([0.0, 0.6, 0.95, curves.MAX_SMOOTHING])
+            c = self.ts.SmoothedCurve()
+            for cut in sorted(rng.sample(range(n + 1), min(n + 1, 5))) + [n]:
+                c.update(pts[:cut], w)  # (a longer series that starts with the shorter one, as Curves makes it)
+            want = curves.smooth(vals, w)
+            self.assertEqual((c.steps, len(c.raw), len(c.smoothed)), ([p[0] for p in pts], n, n))
+            for got, exp in zip(c.smoothed, want):
+                if math.isnan(exp):
+                    self.assertTrue(math.isnan(got))
+                else:
+                    self.assertAlmostEqual(got, exp, delta=1e-9 * max(1.0, abs(exp)))
+        c = self.ts.SmoothedCurve()
+        pts = ((1, 1.0, 0.0), (2, 3.0, 0.0))
+        self.assertTrue(c.update(pts, 0.6))
+        self.assertFalse(c.update(pts, 0.6))  # nothing new
+        self.assertFalse(c.update(tuple(pts), 0.6))
+        self.assertTrue(c.update(pts, 0.9))  # another weight: smoothed again
+        self.assertEqual(c.smoothed, curves.smooth([1.0, 3.0], 0.9))
+        self.assertTrue(c.update(((0, 5.0, 0.0),) + pts, 0.9))  # a point before the others: all again
+        self.assertEqual(c.smoothed, curves.smooth([5.0, 1.0, 3.0], 0.9))
+
+
+class TrainingGui(ReaderBase):
+    """Job details → Training in the app: the step chart, the section, the New Job command.
+    Skipped where PyGObject/GTK 4 is missing."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from gpuq.gui import charts, dialogs, training, widgets
+        except (ImportError, ValueError) as e:
+            raise unittest.SkipTest("GTK 4 / libadwaita not available: %s" % e)
+        cls.charts, cls.dialogs, cls.training, cls.widgets = charts, dialogs, training, widgets
+
+    def draw(self, chart, w=400, h=170):
+        import cairo
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        chart._draw(chart, cairo.Context(surf), w, h)
+        surf.flush()
+        data, stride = surf.get_data(), surf.get_stride()
+
+        def px(x, y):  # (r, g, b, a), premultiplied
+            o = int(y) * stride + int(x) * 4
+            b, g, r, a = data[o:o + 4]
+            return r, g, b, a
+
+        return px
+
+    def test_a_step_chart_draws_steps_faint_raw_values_and_the_smoothed_line(self):
+        c = self.charts
+        chart = c.StepChart("loss by step")
+        steps = [262144 * (i + 1) for i in range(763)]
+        raw = [1.5 + 0.3 * math.sin(i / 7) for i in range(763)]
+        smoothed = curves.smooth(raw, 0.9)
+        chart.set_curve(steps, raw, smoothed)
+        self.assertEqual([s.faint for s in chart.series], [True, False])
+        self.assertLessEqual(chart._n(), chart.MAX_POINTS)
+        self.assertEqual((chart.series[0].points[-1][0], chart.series[1].points[0][0]), (steps[-1], steps[0]))
+        px = self.draw(chart)
+        x0, y0, pw, ph = chart._plot
+        self.assertEqual([t for _x, t in chart._x_labels(pw)], ["50M", "100M", "150M", "200M"])
+        self.assertEqual(chart._tick_label(1.6, 0.2, 1.2, 1.8), "1.6")
+        # where the raw values peak, away from the smoothed line: the raw line see-through, the
+        # smoothed one opaque, both in the series' hue (blue); no wash under them
+        lo, hi, _step = chart._y_bounds(chart._stacked_values())
+        y_of = lambda v: y0 + ph * (1 - (v - lo) / (hi - lo))  # noqa: E731
+        mid = chart._n() // 2
+        j = max(range(mid - 20, mid + 20), key=lambda k: chart.series[0].points[k][1])
+        x, r = chart.series[0].points[j]
+        sm = chart.series[1].points[j][1]
+        self.assertGreater(y_of(sm) - y_of(r), 10)
+        near = lambda y: [px(chart._x(x), yy) for yy in range(int(y) - 2, int(y) + 3)]  # noqa: E731
+        faint = max(near(y_of(r)), key=lambda p: p[3])
+        self.assertTrue(30 < faint[3] < 140 and faint[2] > faint[0] + 20, faint)
+        line = max(near(y_of(sm)), key=lambda p: p[3])
+        self.assertTrue(line[3] > 240 and line[2] > line[0] + 60, line)
+        self.assertEqual(px(chart._x(x), y0 + ph - 2)[3], 0)  # below the lines: nothing (no area wash here)
+        # the readout: step, smoothed value, raw value
+        seen = []
+        chart.on_cursor = seen.append
+        chart._set_cursor(chart._n() - 1)
+        self.assertEqual(seen[-1], "step %s · %s (raw %s)" % ("{:,}".format(steps[-1]),
+                                                                self.widgets_value(smoothed[-1]), self.widgets_value(raw[-1])))
+        # more points: the crosshair stays at its step
+        at = chart.series[0].points[chart._n() // 2][0]
+        chart._set_cursor(chart._n() // 2)
+        chart.set_curve(steps + [steps[-1] + 262144], raw + [1.0], curves.smooth(raw + [1.0], 0.9))
+        self.assertLessEqual(abs(chart.series[0].points[chart.cursor][0] - at), 2 * 262144)
+        # no smoothing: one line, no faint copy
+        chart.set_curve(steps, raw, None)
+        self.assertEqual([s.faint for s in chart.series], [False])
+
+    def widgets_value(self, v):
+        from gpuq.gui.timeseries import fmt_value
+
+        return fmt_value(v)
+
+    def test_a_step_axis_has_no_time_gaps(self):
+        chart = self.charts.StepChart("gaps")
+        steps = [0, 1, 2, 3, 1000000, 1000001]  # far apart, as steps are: one line all the same
+        chart.set_curve(steps, [1.0, 1.0, 1.0, 1.0, 2.0, 2.0])
+        px = self.draw(chart)
+        x0, y0, pw, ph = chart._plot
+        lo, hi, _step = chart._y_bounds([[1.0, 2.0]])
+        mid = chart._x(500000)
+        y_mid = y0 + ph * (1 - (1.5 - lo) / (hi - lo))
+        self.assertTrue(any(px(mid, y)[3] > 200 for y in range(int(y_mid) - 3, int(y_mid) + 4)))
+        one = self.charts.StepChart("one point")
+        one.set_curve([5000], [0.0])
+        self.draw(one)
+        self.assertEqual(one._x_labels(300), [(5000, "5,000")])
+        self.assertEqual(one._y_bounds([[0.0]])[:2], (0.0, 1.0))
+
+    def test_time_charts_draw_as_before(self):
+        # The step chart's hooks must leave the time charts as they were: time labels, wash, gaps.
+        c = self.charts
+        now = time.time()
+        chart = c.TimeChart("util", lambda v: "%d%%" % round(v), y_range=(0, 100))
+        chart.set_window(300)
+        pts = [(now - 300 + i, 40.0) for i in range(300)]
+        pts = pts[:100] + pts[160:]  # 60 s without samples
+        chart.set_data([c.Series("GPU", 0, pts)])
+        self.assertFalse(chart.series[0].faint)
+        self.assertTrue(chart.area)
+        px = self.draw(chart, 400, 150)
+        x0, y0, pw, ph = chart._plot
+        self.assertEqual([t for _x, t in chart._x_labels(pw)], ["now", "−1 min", "−2 min", "−3 min",
+                                                                 "−4 min", "−5 min"])
+        self.assertEqual(chart._tick_label(25, 25, 0, 100), "25%")
+        y_line = y0 + ph * 0.6  # (40%: off the grid lines)
+        under = px(chart._x(now - 50), y_line + 20)
+        self.assertTrue(0 < under[3] < 60, under)  # the ~12% wash under the line
+        self.assertEqual(px(chart._x(now - 170), y_line)[3], 0)  # the gap: no line
+        self.assertGreater(px(chart._x(now - 50), y_line)[3], 200)
+        el = c.TimeChart("vram", str, axis_mode="elapsed", gap_s=12)
+        el.set_data([c.Series("V", 0, [(now - 600, 1.0), (now, 1.0)])], t_range=(now - 600, now))
+        self.assertEqual([t for _x, t in el._x_labels(300)], ["start", "2 min", "4 min", "6 min", "8 min", "10 min"])
+
+    def test_the_section_builds_charts_when_their_group_opens(self):
+        tags = ["actions/build", "actions/craft", "loss/entropy", "loss/kl", "fps"]
+        self.jsonl(4, 100, *[json.dumps({"step": i, "ts": 1765300000.0 + i, "values": {t: float(i) for t in tags}}) + "\n"
+                             for i in range(50)])
+        prefs = dict(self.dialogs.PREFS_DEFAULTS)
+        window = types.SimpleNamespace(prefs=prefs, open_path=lambda p: None)
+        sec = self.training.TrainingSection(window, {"id": 4, "state": "done", "start_ts": 1.0, "end_ts": 2.0})
+        self.assertFalse(sec.get_visible())
+        sec.curves.refresh()
+        sec._show(sec.curves.snapshot())
+        self.assertTrue(sec.get_visible())
+        self.assertEqual(sec.order, ["actions", "loss", ""])
+        built = lambda: {n: sorted(sec.groups[n].curves) for n in sec.order}  # noqa: E731
+        # nothing remembered: the first group is open, and only its charts were made
+        self.assertEqual(built(), {"actions": ["actions/build", "actions/craft"], "loss": [], "": []})
+        c = sec.groups["actions"].curves["actions/build"]
+        self.assertEqual(c.chart._n(), 50)
+        self.assertEqual(c.card.readout.get_label(), "step 49 · %s (raw 49)" % self.widgets_value(c.data.smoothed[-1]))
+        # filtering: the groups with a match open, the others hide
+        sec.filter.set_text("KL")
+        sec._on_filter(sec.filter)
+        self.assertEqual([(n, g.expander.get_visible(), g.expander.get_expanded(), g.shown) for n, g in sec.groups.items()],
+                         [("actions", False, False, []), ("loss", True, True, ["loss/kl"]), ("", False, False, [])])
+        self.assertEqual(built()["loss"], ["loss/kl"])
+        self.assertEqual(prefs["curve_groups"], {})  # what the filter opens is not remembered
+        sec.filter.set_text("")
+        sec._on_filter(sec.filter)
+        self.assertEqual([g.expander.get_expanded() for g in sec.groups.values()], [True, False, False])
+        # a group the user opens is remembered, with the others' state
+        sec.groups[""].expander.set_expanded(True)
+        self.assertEqual(prefs["curve_groups"], {"actions": True, "loss": False, "": True})
+        self.assertEqual(built()[""], ["fps"])
+        with open(self.dialogs.prefs_path()) as f:
+            self.assertEqual(json.load(f)["curve_groups"], {"actions": True, "loss": False, "": True})
+        # smoothing: every chart made so far follows, once the slider rests
+        from gi.repository import GLib
+
+        sec.scale.set_value(0.0)
+        end = time.time() + 5
+        while sec._smooth_timer and time.time() < end:
+            GLib.MainContext.default().iteration(False)
+        self.assertEqual(prefs["curve_smoothing"], 0.0)
+        self.assertEqual([s.faint for s in c.chart.series], [False])
+        # another job's section opens the groups as remembered
+        sec2 = self.training.TrainingSection(window, {"id": 4, "state": "done", "start_ts": 1.0, "end_ts": 2.0})
+        sec2.curves.refresh()
+        sec2._show(sec2.curves.snapshot())
+        self.assertEqual([g.expander.get_expanded() for g in sec2.groups.values()], [True, False, True])
+        sec2.stop()
+        sec.stop()
+
+    def test_a_job_without_curves_shows_no_section(self):
+        window = types.SimpleNamespace(prefs=dict(self.dialogs.PREFS_DEFAULTS))
+        sec = self.training.TrainingSection(window, {"id": 5, "state": "running", "start_ts": 1.0, "end_ts": None})
+        sec.curves.refresh()
+        sec._show(sec.curves.snapshot())
+        self.assertFalse(sec.get_visible())
+
+    def test_the_new_job_command(self):
+        args = self.dialogs.job_args
+        self.assertEqual(args(["python", "train.py"], "t", "/l.log", vram_mb=3584, util=60, time_s=1500,
+                              tb_dir="/runs/x/tb"),
+                         ["run", "--name", "t", "--priority", "0", "--vram", "3584M", "--util", "60", "--time", "1500s",
+                          "--tb", "/runs/x/tb", "--log", "/l.log", "--", "python", "train.py"])
+        self.assertNotIn("--tb", args(["a"], "t", "/l.log", now=True, from_profile=3))
+        self.assertEqual(args(["a"], "t", "/l.log", profile=True, extrapolate="20/5000", tb_dir="/x"),
+                         ["profile", "--name", "t", "--max-time", "5m", "--extrapolate", "20/5000", "--log", "/l.log",
+                          "--", "a"])  # (gpuq profile has no --tb)
+
+
 REAL_EVENT_FILE = "/home/skytl/Documents/claude_factorio/runs/sim_od_s1/tb/events.out.tfevents.1796766804.TARDIS.932675.0"
 
 

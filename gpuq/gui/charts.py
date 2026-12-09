@@ -1,4 +1,5 @@
-"""Cairo chart widgets: time-series chart, segmented bar, meter, legend swatch.
+"""Cairo chart widgets: time-series chart, training-curve chart (by step), bar chart,
+segmented bar, meter, legend swatch.
 
 Colors follow the dataviz method: two validated categorical slots (blue, orange;
 checked with validate_palette.js against the libadwaita card surface in light
@@ -9,6 +10,7 @@ color. One y-axis per chart; two measures means two charts.
 
 from __future__ import annotations
 
+import bisect
 import math
 import time
 from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
@@ -18,9 +20,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Adw, Gdk, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
-from .timeseries import JobSpan, assign_lanes, when_text  # noqa: E402
+from ..curves import downsample  # noqa: E402
+from .timeseries import JobSpan, assign_lanes, fmt_count, fmt_tick, fmt_value, when_text  # noqa: E402
 
 RGBA = Tuple[float, float, float, float]
 
@@ -111,8 +114,14 @@ class _Chart(Gtk.DrawingArea):
         self.add_css_class("chart")
         self.set_draw_func(self._draw)
         self._style_handler = Adw.StyleManager.get_default().connect("notify::dark", lambda *_: self.queue_draw())
+        self.connect("realize", self._on_realize)
         self.connect("unrealize", self._on_unrealize)
         self.update_property([Gtk.AccessibleProperty.LABEL], [accessible_label])
+
+    def _on_realize(self, *_):
+        # Realized again after an unrealize (e.g. a collapsed expander's chart, shown again).
+        if not self._style_handler:
+            self._style_handler = Adw.StyleManager.get_default().connect("notify::dark", lambda *_: self.queue_draw())
 
     def _on_unrealize(self, *_):
         if self._style_handler:
@@ -151,11 +160,16 @@ class _Chart(Gtk.DrawingArea):
 
 
 class Series:
+    """A chart's series: ``(x, value)`` points (None: no value there). A ``faint`` series
+    is context behind the others (a training curve's raw values behind the smoothed
+    ones): a thin line in its slot's color at low alpha, with no area wash and no marker."""
+
     def __init__(self, name: str, slot: int, points: Optional[Sequence[Tuple[float, Optional[float]]]] = None,
-                 fmt: Optional[Callable[[float], str]] = None):
+                 fmt: Optional[Callable[[float], str]] = None, faint: bool = False):
         self.name, self.slot = name, slot
         self.points: List[Tuple[float, Optional[float]]] = list(points or [])
         self.fmt = fmt
+        self.faint = faint
 
 
 class TimeChart(_Chart):
@@ -175,6 +189,7 @@ class TimeChart(_Chart):
 
     PAD_T, PAD_R, AXIS_H = 8, 10, 18
     LANE, BAR, MAX_LANES = 8, 4, 4  # job strip: lane pitch, bar thickness (px), most lanes
+    FAINT_ALPHA, FAINT_WIDTH = 0.3, 1.0  # a faint series' line
 
     def __init__(self, accessible_label: str, fmt_tick: Callable[[float], str], *, stacked: bool = False,
                  y_range: Optional[Tuple[float, float]] = None, min_span: float = 1.0, height: int = 150,
@@ -183,6 +198,8 @@ class TimeChart(_Chart):
         self.fmt_tick, self.stacked, self.y_range = fmt_tick, stacked, y_range
         self.zero_based = zero_based
         self.min_span, self.gap_s, self.axis_mode = min_span, gap_s, axis_mode
+        self.area = True  # a ~10% wash under each line
+        self.empty_text = "collecting…"
         self.series: List[Series] = []
         self.window_s = 300.0
         self.t_range: Optional[Tuple[float, float]] = None
@@ -402,6 +419,20 @@ class TimeChart(_Chart):
             self.on_cursor(self.describe(self.cursor) if self.cursor is not None and self._n() else None)
 
     # ------------------------------------------------------------- drawing
+    def _tick_label(self, value: float, step: float, lo: float, hi: float) -> str:
+        """The label of y tick ``value`` (ticks ``step`` apart, from ``lo`` to ``hi``)."""
+        return self.fmt_tick(value)
+
+    def _x_labels(self, plot_width: float) -> List[Tuple[float, str]]:
+        """The x axis labels, ``(x, text)``, most important first: one that would
+        collide with an earlier one is left out."""
+        t0, t1 = self._times()
+        span = max(1.0, t1 - t0)
+        st = time_step(span)
+        if self.axis_mode == "elapsed":
+            return [(t0 + k * st, _fmt_span(k * st) if k else "start") for k in range(int(span // st) + 1)]
+        return [(t1, "now")] + [(t1 - k * st, "\u2212" + _fmt_span(k * st)) for k in range(1, int(span // st) + 1)]
+
     def _draw(self, _area, cr, width, height):
         tops = self._stacked_values()
         lo, hi, step = self._y_bounds(tops)
@@ -410,7 +441,7 @@ class TimeChart(_Chart):
         while v <= hi + step * 0.001:
             ticks.append(v)
             v += step
-        gutter = max(self.layout(self.fmt_tick(t)).get_pixel_size()[0] for t in ticks) + 8
+        gutter = max(self.layout(self._tick_label(t, step, lo, hi)).get_pixel_size()[0] for t in ticks) + 8
         px, py = gutter, self.PAD_T + self._strip_h()
         pw, ph = max(10, width - gutter - self.PAD_R), max(10, height - py - self.AXIS_H)
         self._plot = (px, py, pw, ph)
@@ -426,18 +457,11 @@ class TimeChart(_Chart):
             cr.move_to(px, yy)
             cr.line_to(px + pw, yy)
             cr.stroke()
-            self.text(cr, self.fmt_tick(t), px - 6, yy - 8, align="right")
+            self.text(cr, self._tick_label(t, step, lo, hi), px - 6, yy - 8, align="right")
 
         # x axis labels
-        t0, t1 = self._times()
-        span = max(1.0, t1 - t0)
-        st = time_step(span)
-        if self.axis_mode == "elapsed":
-            labels = [(t0 + k * st, _fmt_span(k * st) if k else "start") for k in range(int(span // st) + 1)]
-        else:
-            labels = [(t1, "now")] + [(t1 - k * st, "\u2212" + _fmt_span(k * st)) for k in range(1, int(span // st) + 1)]
         taken: List[Tuple[float, float]] = []
-        for ts, lab in labels:
+        for ts, lab in self._x_labels(pw):
             w = self.layout(lab).get_pixel_size()[0]
             x = self._x(ts) - w / 2
             x = min(max(x, px), px + pw - w)  # keep edge labels inside the plot
@@ -461,7 +485,7 @@ class TimeChart(_Chart):
 
         n = self._n()
         if not n:
-            self.text(cr, "collecting…", px + pw / 2, py + ph / 2 - 8, align="center")
+            self.text(cr, self.empty_text, px + pw / 2, py + ph / 2 - 8, align="center")
             return
 
         cr.save()
@@ -473,24 +497,25 @@ class TimeChart(_Chart):
             below = tops[si - 1] if (self.stacked and si > 0) else None
             rgba = color("series", s.slot)
             for seg in _segments(pts0, col, self.gap_s):
-                # area wash (~10%)
+                if self.area and not s.faint:
+                    # area wash (~10%)
+                    cr.new_path()
+                    for k, i in enumerate(seg):
+                        (cr.move_to if k == 0 else cr.line_to)(self._x(pts0[i][0]), y_of(col[i]))
+                    for i in reversed(seg):
+                        base = below[i] if below is not None and below[i] is not None else lo
+                        cr.line_to(self._x(pts0[i][0]), y_of(base))
+                    cr.close_path()
+                    cr.set_source_rgba(rgba[0], rgba[1], rgba[2], 0.12)
+                    cr.fill()
+                # 2px line (a faint series: thin and see-through)
                 cr.new_path()
                 for k, i in enumerate(seg):
                     (cr.move_to if k == 0 else cr.line_to)(self._x(pts0[i][0]), y_of(col[i]))
-                for i in reversed(seg):
-                    base = below[i] if below is not None and below[i] is not None else lo
-                    cr.line_to(self._x(pts0[i][0]), y_of(base))
-                cr.close_path()
-                cr.set_source_rgba(rgba[0], rgba[1], rgba[2], 0.12)
-                cr.fill()
-                # 2px line
-                cr.new_path()
-                for k, i in enumerate(seg):
-                    (cr.move_to if k == 0 else cr.line_to)(self._x(pts0[i][0]), y_of(col[i]))
-                cr.set_line_width(2)
+                cr.set_line_width(self.FAINT_WIDTH if s.faint else 2)
                 cr.set_line_join(1)
                 cr.set_line_cap(1)
-                cr.set_source_rgba(*rgba)
+                cr.set_source_rgba(*(rgba[:3] + (self.FAINT_ALPHA,) if s.faint else rgba))
                 cr.stroke()
         cr.restore()
 
@@ -506,7 +531,7 @@ class TimeChart(_Chart):
             idx = n - 1
         for si, s in enumerate(self.series):
             val = tops[si][idx] if idx < len(tops[si]) else None
-            if val is None:
+            if val is None or s.faint:
                 continue
             x, yy = self._x(pts0[idx][0]), y_of(val)
             cr.set_source_rgba(*color("surface"))
@@ -555,6 +580,160 @@ class TimeChart(_Chart):
             cr.set_source_rgba(*self.ink(0.9 if hot else 0.5))
             cr.fill()
         cr.restore()
+
+
+class StepChart(TimeChart):
+    """A training curve, drawn the way TensorBoard draws one: x is the training step (not
+    time), y fits the values, the raw values are a faint line and their smoothed values
+    the 2px line on top (``set_curve``). No time gaps: a line breaks only where a value is
+    missing (nan). The crosshair readout gives the step, the smoothed value and the raw
+    one. Each line is downsampled to about the chart's width in pixels (at most
+    ``MAX_POINTS``), after smoothing; the crosshair stays put when the data changes."""
+
+    MAX_POINTS = 1000
+    # The width it asks for (it needs none): a grid of these cards, which flows by the cards'
+    # natural width, puts two on a line in the wide dialog and one when narrower.
+    NATURAL_WIDTH = 340
+    X_LABEL_PITCH = 70  # about one step label every this many pixels
+
+    def __init__(self, accessible_label: str, height: int = 150):
+        super().__init__(accessible_label, fmt_value, gap_s=math.inf, axis_mode="step", zero_based=False,
+                         height=height)
+        self.area = False  # a wash down to an axis that doesn't start at 0 would mean nothing
+        self.empty_text = "no values"
+        self._curve: Tuple[Sequence[float], Sequence[float], Optional[Sequence[float]]] = ((), (), None)
+        self._idx: List[int] = []  # the index in _curve of each point drawn
+        self._size = 0.0  # the largest value drawn (in absolute value)
+        self._sampled = 0  # points drawn per line, from the width
+        self._pointer_x: Optional[float] = None
+        self._resize_idle = 0
+        motion = Gtk.EventControllerMotion()
+        motion.connect("leave", lambda *_: setattr(self, "_pointer_x", None))
+        self.add_controller(motion)
+        self.connect("resize", self._on_resize)
+
+    def do_measure(self, orientation, for_size):
+        if orientation == Gtk.Orientation.HORIZONTAL:
+            return 0, self.NATURAL_WIDTH, -1, -1
+        h = self.get_content_height()
+        return h, h, -1, -1
+
+    # ---------------------------------------------------------------- data
+    def set_curve(self, steps: Sequence[float], raw: Sequence[float], smoothed: Optional[Sequence[float]] = None) -> None:
+        """Show a curve: ``steps`` ascending, the ``raw`` value at each and the ``smoothed``
+        ones (None: the raw values are the line). The crosshair stays under the pointer,
+        else at the same step."""
+        keep = self.series[0].points[self.cursor][0] if self.cursor is not None and self._n() else None
+        self._curve = (steps, raw, smoothed)
+        self._resample(keep)
+
+    def _target(self) -> int:
+        return max(2, min(self.MAX_POINTS, self.get_width() or self.NATURAL_WIDTH))
+
+    def _on_resize(self, *_):
+        if self._curve[0] and self._target() != self._sampled and not self._resize_idle:
+            self._resize_idle = GLib.idle_add(self._resample_now)  # (not in the middle of a size allocation)
+
+    def _resample_now(self) -> bool:
+        self._resize_idle = 0
+        if self._target() != self._sampled:
+            self._resample(self.series[0].points[self.cursor][0] if self.cursor is not None and self._n() else None)
+        return False
+
+    def _resample(self, keep_step: Optional[float]) -> None:
+        steps, raw, smoothed = self._curve
+        self._sampled = self._target()
+        self._idx = downsample(range(len(steps)), self._sampled)
+        xs = [steps[i] for i in self._idx]
+        series = []
+        if smoothed is not None:
+            series.append(Series("raw", 0, [(x, _finite(raw[i])) for x, i in zip(xs, self._idx)], faint=True))
+        line = smoothed if smoothed is not None else raw
+        series.append(Series("smoothed", 0, [(x, _finite(line[i])) for x, i in zip(xs, self._idx)]))
+        self._size = max((abs(v) for s in series for _x, v in s.points if v is not None), default=0.0)
+        cursor = None
+        if xs and self.cursor is not None:
+            if self._pointer_x is not None:  # under the pointer: the step at its x on the new scale
+                px, _py, pw, _ph = self._plot
+                x0, x1 = _x_span(xs[0], xs[-1])
+                keep_step = x0 + (self._pointer_x - px) / max(1e-9, pw) * (x1 - x0)
+            if keep_step is not None:
+                cursor = _nearest(xs, keep_step)
+        self.cursor = cursor
+        self.set_data(series)
+
+    def _times(self) -> Tuple[float, float]:
+        if self.t_range:
+            return self.t_range
+        pts = self.series[0].points if self.series else ()
+        return _x_span(pts[0][0], pts[-1][0]) if pts else (0.0, 1.0)
+
+    def _y_bounds(self, tops) -> Tuple[float, float, float]:
+        vals = [v for col in tops for v in col if v is not None]
+        lo, hi = (min(vals), max(vals)) if vals else (0.0, 1.0)
+        if hi - lo <= 1e-9 * max(abs(lo), abs(hi)):  # one value: a band around it (0 to 1 for 0)
+            pad = abs(lo) * 0.1
+            lo, hi = (lo - pad, hi + pad) if pad else (0.0, 1.0)
+        step = nice_step(hi - lo)
+        lo, hi = math.floor(lo / step) * step, math.ceil(hi / step) * step
+        if hi <= lo:
+            hi = lo + step
+        return lo, hi, step
+
+    # --------------------------------------------------------- interaction
+    def _on_motion(self, ctrl, x, y):
+        self._pointer_x = x
+        super()._on_motion(ctrl, x, y)
+
+    def last_text(self) -> str:
+        """The readout of the last point (the card's caption while nothing is hovered)."""
+        return self.describe(self._n() - 1) if self._n() else ""
+
+    def describe(self, idx: int) -> str:
+        steps, raw, smoothed = self._curve
+        i = self._idx[idx]
+
+        def fmt(v: float) -> str:  # what the eye sees as 0 is 0 (a smoothed 0/1 flag decays to 4e-143)
+            return fmt_value(0.0 if abs(v) < self._size * 1e-9 else v)
+
+        line = smoothed[i] if smoothed is not None else raw[i]
+        text = "step %s · %s" % (fmt_count(steps[i]), fmt(line))
+        if smoothed is not None and fmt(raw[i]) != fmt(line):
+            text += " (raw %s)" % fmt(raw[i])
+        return text
+
+    # ------------------------------------------------------------- drawing
+    def _tick_label(self, value: float, step: float, lo: float, hi: float) -> str:
+        return fmt_tick(value, step, max(abs(lo), abs(hi)))
+
+    def _x_labels(self, plot_width: float) -> List[Tuple[float, str]]:
+        pts = self.series[0].points if self.series else ()
+        if not pts:
+            return []
+        first, last = pts[0][0], pts[-1][0]
+        if first == last:
+            return [(first, fmt_tick(first, 1, abs(first)))]
+        st = max(1.0, nice_step(last - first, max(2, int(plot_width // self.X_LABEL_PITCH))))
+        ks = range(math.ceil(first / st), math.floor(last / st) + 1)
+        top = max(abs(ks[0] * st), abs(ks[-1] * st)) if ks else 0.0
+        return [(k * st, fmt_tick(k * st, st, top)) for k in ks]
+
+
+def _finite(v: float) -> Optional[float]:
+    return v if math.isfinite(v) else None
+
+
+def _x_span(first: float, last: float) -> Tuple[float, float]:
+    """The x range of points from ``first`` to ``last``; one step alone sits in the middle."""
+    return (first, last) if last > first else (first - 1, first + 1)
+
+
+def _nearest(xs: Sequence[float], x: float) -> int:
+    """The index of the value of ascending ``xs`` nearest to ``x``."""
+    i = bisect.bisect_left(xs, x)
+    if i == len(xs) or (i > 0 and x - xs[i - 1] <= xs[i] - x):
+        i -= 1
+    return max(0, i)
 
 
 class Bar(NamedTuple):

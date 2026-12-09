@@ -149,16 +149,18 @@ def legend(items: List[Tuple[Callable[[], RGBA], str, str]], shape: str = "box")
 
 
 class ChartCard(Gtk.Box):
-    """Card: title, a readout line (crosshair value, else a default caption), chart, legend."""
+    """Card: title, a readout line (crosshair value, else a default caption), chart, legend.
+    The readout is right of the title, or under it with ``readout_below`` (long titles)."""
 
-    def __init__(self, title: str, chart, legend_items=None, legend_shape: str = "line"):
+    def __init__(self, title: str, chart, legend_items=None, legend_shape: str = "line", readout_below: bool = False):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.add_css_class("card")
         self.add_css_class("chart-card")
-        head = Gtk.Box(spacing=8)
+        head = Gtk.Box(spacing=8) if not readout_below else Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.title = label(title, ["heading"])
         head.append(self.title)
-        self.readout = label("", ["caption", "numeric", "dim-label"], xalign=1.0, ellipsize=True)
+        self.readout = label("", ["caption", "numeric", "dim-label"], xalign=0.0 if readout_below else 1.0,
+                             ellipsize=True)
         # Ask for no width, whatever the text, and fill what the card gets. The text
         # changes as the pointer moves: if it asked for its width, a long crosshair
         # readout could flow the chart grid to one column, which moves the chart from

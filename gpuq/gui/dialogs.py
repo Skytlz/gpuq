@@ -1,4 +1,4 @@
-"""Dialogs: job details with usage charts, queue-a-job, app preferences."""
+"""Dialogs: job details with usage charts and training curves, queue-a-job, app preferences."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from .. import config  # noqa: E402
 from ..units import parse_duration_s, parse_size_mb, parse_util  # noqa: E402
 from .charts import Series, TimeChart, color  # noqa: E402
 from .poller import load_samples  # noqa: E402
+from .training import DEFAULT_SMOOTHING, TrainingSection  # noqa: E402
 from .widgets import SOURCE, ChartCard, StatTile, clock, detail_row, dur, gb, label  # noqa: E402
 from ..energy import fmt_cost, fmt_energy  # noqa: E402
 
@@ -26,7 +27,10 @@ from ..energy import fmt_cost, fmt_energy  # noqa: E402
 
 PREFS_DEFAULTS = {"refresh_s": 1.0, "notify": True,
                   "chart_range": 300, "chart_jobs": True,  # the Monitor page's range and job overlay
-                  "cost_range": 1}  # ...and its electricity chart's, in days (1: the last 24 h by hour)
+                  "cost_range": 1,  # ...and its electricity chart's, in days (1: the last 24 h by hour)
+                  # Job details → Training: the curves' smoothing, and which groups of charts are
+                  # open ({group name: open?}, for every job: the same names mean the same thing)
+                  "curve_smoothing": DEFAULT_SMOOTHING, "curve_groups": {}}
 
 
 def prefs_path() -> str:
@@ -83,7 +87,7 @@ class PrefsDialog(Adw.PreferencesDialog):
 
 
 class JobDetailsDialog(Adw.Dialog):
-    """One job: outcome, measured usage over its run, and every detail."""
+    """One job: outcome, measured usage over its run, its training curves, and every detail."""
 
     def __init__(self, window, job: dict):
         super().__init__(title="Job %d · %s" % (job["id"], job["name"] or ""), content_width=820, content_height=760)
@@ -119,6 +123,8 @@ class JobDetailsDialog(Adw.Dialog):
         self.no_samples = label("", ["dim-label"], wrap=True)
         self.no_samples.set_visible(False)
         box.append(self.no_samples)
+        self.training = TrainingSection(window, job)  # shows itself if the job has curves
+        box.append(self.training)
 
         group = Adw.PreferencesGroup(title="Details")
         j = job
@@ -151,6 +157,11 @@ class JobDetailsDialog(Adw.Dialog):
         sw.set_child(box)
         tv.set_content(sw)
         self.set_child(tv)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 480sp"))
+        narrow.add_setter(self.training.controls, "orientation", Gtk.Orientation.VERTICAL)
+        narrow.add_setter(self.training.controls, "spacing", 8)
+        self.add_breakpoint(narrow)
+        self.set_size_request(360, 300)  # (a dialog with breakpoints has no minimum size of its own)
 
         state = j["state"]
         from .widgets import STATE
@@ -165,6 +176,7 @@ class JobDetailsDialog(Adw.Dialog):
         self._show_energy(j.get("energy_j"))
         self.connect("closed", self._on_closed)
         self._request()
+        self.training.start()
         if state in ("running", "waiting"):
             self._timer = GLib.timeout_add_seconds(3, self._tick)
 
@@ -176,6 +188,7 @@ class JobDetailsDialog(Adw.Dialog):
         if self._timer:
             GLib.source_remove(self._timer)
             self._timer = 0
+        self.training.stop()
 
     def _show_energy(self, joules: Optional[float]) -> None:
         cfg = self.window.energy_cfg()
@@ -192,14 +205,16 @@ class JobDetailsDialog(Adw.Dialog):
 
         def fetch(q):
             row = q.db.job(jid)
-            return samples(q), (row["energy_j"] if row is not None else None)
+            return samples(q), (dict(row) if row is not None else None)
 
         self.window.poller.call(fetch, self._on_samples)
 
     def _on_samples(self, res, err: Optional[str]) -> None:
         j = self.job
-        samples, energy_j = res if res else ([], j.get("energy_j"))
-        self._show_energy(energy_j)
+        samples, row = res if res else ([], None)
+        self._show_energy(row["energy_j"] if row is not None else j.get("energy_j"))
+        if row is not None:
+            self.training.set_job(row)
         samples = samples or []
         start = j.get("start_ts") or (samples[0]["ts"] if samples else time.time())
         end = j.get("end_ts") or time.time()
@@ -243,8 +258,38 @@ class JobDetailsDialog(Adw.Dialog):
 # ------------------------------------------------------------- new job
 
 
+def job_args(argv: List[str], name: str, log: str, *, profile: bool = False, max_time_min: int = 5,
+             extrapolate: str = "", priority: int = 0, now: bool = False, from_profile: Optional[int] = None,
+             vram_mb: Optional[int] = None, util: Optional[int] = None, time_s: Optional[float] = None,
+             tb_dir: Optional[str] = None) -> List[str]:
+    """The arguments after `gpuq` that queue command ``argv``: `gpuq profile` (``profile``)
+    or `gpuq run` with the New Job dialog's settings."""
+    if profile:
+        args = ["profile", "--name", name, "--max-time", "%dm" % max_time_min]
+        if extrapolate:
+            args += ["--extrapolate", extrapolate]
+    else:
+        args = ["run", "--name", name, "--priority", str(priority)]
+        if now:
+            args += ["--now"]
+        if from_profile is not None:
+            args += ["--from-profile", str(from_profile)]
+        else:
+            if vram_mb is not None:
+                args += ["--vram", "%dM" % vram_mb]
+            if util is not None:
+                args += ["--util", str(util)]
+            if time_s is not None:
+                args += ["--time", "%ds" % time_s]
+        if tb_dir:
+            args += ["--tb", tb_dir]
+    return args + ["--log", log, "--", *argv]
+
+
 class NewJobDialog(Adw.Dialog):
     """Queue a command from the GUI: measure it (gpuq profile) or run it (gpuq run)."""
+
+    TB_HINT = "Only needed for TensorFlow and Keras; PyTorch logs are found on their own"
 
     def __init__(self, window, profiles: List[dict]):
         super().__init__(title="Queue a Job", content_width=560)
@@ -273,11 +318,26 @@ class NewJobDialog(Adw.Dialog):
         pick.add_css_class("flat")
         pick.connect("clicked", lambda *_: self._pick_dir())
         self.dir_row.add_suffix(pick)
+        # gpuq run --tb: where TensorFlow / Keras write their TensorBoard logs (other writers are found without it)
+        self.tb_dir: Optional[str] = None
+        self.tb_row = Adw.ActionRow(title="TensorBoard folder (optional)", subtitle=self.TB_HINT)
+        self.tb_row.set_use_markup(False)
+        self.tb_clear = Gtk.Button(icon_name="edit-clear-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Clear",
+                                   visible=False)
+        self.tb_clear.add_css_class("flat")
+        self.tb_clear.update_property([Gtk.AccessibleProperty.LABEL], ["Clear the TensorBoard folder"])
+        self.tb_clear.connect("clicked", lambda *_: self._set_tb_dir(None))
+        tb_pick = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
+                             tooltip_text="Choose the TensorBoard folder")
+        tb_pick.add_css_class("flat")
+        tb_pick.connect("clicked", lambda *_: self._pick_dir(tb=True))
+        self.tb_row.add_suffix(self.tb_clear)
+        self.tb_row.add_suffix(tb_pick)
         self.mode = Adw.ComboRow(title="Mode", model=Gtk.StringList.new(
             ["Measure it first (gpuq profile)", "Run it (gpuq run)"]))
         self.mode.set_selected(1 if profiles else 0)
         self.mode.connect("notify::selected", lambda *_: self._mode_changed())
-        for w in (self.cmd, self.name, self.dir_row, self.mode):
+        for w in (self.cmd, self.name, self.dir_row, self.tb_row, self.mode):
             g.add(w)
         page.add(g)
 
@@ -318,8 +378,10 @@ class NewJobDialog(Adw.Dialog):
         self.set_child(tv)
         self._mode_changed()
 
-    def _pick_dir(self) -> None:
-        dlg = Gtk.FileDialog(title="Working directory", initial_folder=Gio.File.new_for_path(self.cwd))
+    def _pick_dir(self, tb: bool = False) -> None:
+        start = (self.tb_dir or self.cwd) if tb else self.cwd
+        dlg = Gtk.FileDialog(title="TensorBoard folder" if tb else "Working directory",
+                             initial_folder=Gio.File.new_for_path(start))
 
         def done(d, res):
             try:
@@ -327,13 +389,22 @@ class NewJobDialog(Adw.Dialog):
             except GLib.Error:
                 return
             if f is not None and f.get_path():
-                self.cwd = f.get_path()
-                self.dir_row.set_subtitle(self.cwd)
+                if tb:
+                    self._set_tb_dir(f.get_path())
+                else:
+                    self.cwd = f.get_path()
+                    self.dir_row.set_subtitle(self.cwd)
 
         dlg.select_folder(self.window, None, done)
 
+    def _set_tb_dir(self, path: Optional[str]) -> None:
+        self.tb_dir = path
+        self.tb_row.set_subtitle(path or self.TB_HINT)
+        self.tb_clear.set_visible(bool(path))
+
     def _mode_changed(self) -> None:
         run = self.mode.get_selected() == 1
+        self.tb_row.set_visible(run)  # (gpuq profile has no --tb)
         self.g_run.set_visible(run)
         self.g_prof.set_visible(not run)
         self.submit.set_label("Start" if run and self.now.get_active() else "Queue")
@@ -389,25 +460,11 @@ class NewJobDialog(Adw.Dialog):
             c if c.isalnum() or c in "-_." else "_" for c in name)[:40]))
         cmd = gpuq_argv()
         shown = len(cmd)
-        if self.mode.get_selected() == 0:
-            cmd += ["profile", "--name", name, "--max-time", "%dm" % self.max_time.get_value()]
-            if self.extrap.get_text().strip():
-                cmd += ["--extrapolate", self.extrap.get_text().strip()]
-        else:
-            cmd += ["run", "--name", name, "--priority", str(int(self.prio.get_value()))]
-            if self.now.get_active():
-                cmd += ["--now"]
-            pid = self.prof_ids[self.from_prof.get_selected()]
-            if pid is not None:
-                cmd += ["--from-profile", str(pid)]
-            else:
-                if "vram" in out:
-                    cmd += ["--vram", "%dM" % out["vram"]]
-                if "util" in out:
-                    cmd += ["--util", str(out["util"])]
-                if "time" in out:
-                    cmd += ["--time", "%ds" % out["time"]]
-        cmd += ["--log", log, "--", *argv]
+        cmd += job_args(argv, name, log, profile=self.mode.get_selected() == 0,
+                        max_time_min=self.max_time.get_value(), extrapolate=self.extrap.get_text().strip(),
+                        priority=int(self.prio.get_value()), now=self.now.get_active(),
+                        from_profile=self.prof_ids[self.from_prof.get_selected()], vram_mb=out.get("vram"),
+                        util=out.get("util"), time_s=out.get("time"), tb_dir=self.tb_dir)
         env = dict(os.environ)
         pp = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if PYHOOK not in pp:
