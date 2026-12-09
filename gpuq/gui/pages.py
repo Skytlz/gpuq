@@ -16,9 +16,10 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
 
 from .. import config  # noqa: E402
-from ..energy import fmt_cost, fmt_energy, fmt_energy_cost  # noqa: E402
+from ..energy import (J_PER_KWH, day_slots, fmt_cost, fmt_energy, fmt_energy_cost, fmt_money,  # noqa: E402
+                      fmt_money_fine, hour_slots, step_decimals)
 from ..units import flag_dur, flag_size  # noqa: E402
-from .charts import Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
+from .charts import Bar, BarChart, Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
 from .timeseries import JobSpan, bucket_means  # noqa: E402
 from .widgets import (SOURCE, ChartCard, KeyedRows, StatTile, ago, detail_row, dur, gb, label,  # noqa: E402
                       legend, set_text, state_badge)
@@ -82,6 +83,7 @@ class MonitorPage(Gtk.Box):
     HISTORY_S = 15 * 60  # ranges up to this use this window's own samples, about one a second
     RANGES = ((60, "1 min"), (300, "5 min"), (900, "15 min"), (3600, "1 h"), (6 * 3600, "6 h"), (86400, "24 h"))
     BUCKETS = 360        # longer ranges average the stored samples (every 5 s) into this many points
+    COST_RANGES = ((1, "24 h"), (7, "7 days"), (30, "30 days"))  # in days; 1 is shown by the hour
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
@@ -93,6 +95,10 @@ class MonitorPage(Gtk.Box):
         self.history: List[dict] = []
         self.last_status: Optional[dict] = None
         self._bucketed: Tuple[Any, list] = (None, [])
+        self.cost_days = prefs["cost_range"] if prefs["cost_range"] in dict(self.COST_RANGES) else 1
+        self.energy_hours: List[tuple] = []
+        self.energy_days: List[tuple] = []
+        self._cost_sig: Any = None
         box = _page_box()
 
         # headline stat tiles
@@ -182,6 +188,36 @@ class MonitorPage(Gtk.Box):
         split.append(leg)
         box.append(split)
 
+        # electricity: what the GPU used, and cost, per hour or day
+        head = self.cost_head = Gtk.Box(spacing=12)  # stacked vertically by the window's narrow breakpoint
+        intro = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        intro.append(label("Electricity", ["title-4"]))
+        self.cost_sub = label("", ["dim-label"], wrap=True)
+        intro.append(self.cost_sub)
+        head.append(intro)
+        linked = Gtk.Box(halign=Gtk.Align.START, valign=Gtk.Align.CENTER)
+        linked.add_css_class("linked")
+        first = None
+        for days, text in self.COST_RANGES:
+            b = Gtk.ToggleButton(label=text)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            if days == self.cost_days:
+                b.set_active(True)
+            b.connect("toggled", self._on_cost_range, days)
+            linked.append(b)
+        head.append(linked)
+        box.append(head)
+        self.c_cost = BarChart("GPU electricity per hour or day, queued jobs and the rest stacked", self._cost_tick)
+        self.card_cost = ChartCard("Cost", self.c_cost, [
+            (lambda: color("series", 0), "Queued jobs", ""),
+            (lambda: color("series", 1), "Not queued", "")], legend_shape="box")
+        self.card_cost.figures[0].set_tooltip_text("Energy while queued jobs ran, split among them")
+        self.card_cost.figures[1].set_tooltip_text("The desktop, other programs, and the GPU idling")
+        box.append(self.card_cost)
+
         # programs on the GPU
         box.append(_section("Programs on the GPU",
                             "Every process holding GPU memory, from NVML. Queued programs belong to a gpuq job."))
@@ -211,6 +247,79 @@ class MonitorPage(Gtk.Box):
         self._describe_range()
         self._render_charts()
 
+    def _on_cost_range(self, button: Gtk.ToggleButton, days: int) -> None:
+        if not button.get_active():
+            return
+        self.cost_days = days
+        self._save_pref("cost_range", days)
+        self.c_cost.cursor = None
+        self._render_cost()
+
+    def _cost_cfg(self) -> dict:
+        return self.window.energy_cfg()
+
+    def _cost_tick(self, v: float, step: float) -> str:
+        cfg = self._cost_cfg()
+        if cfg["energy_price"] > 0:
+            return fmt_money(v, cfg["currency"], 0 if step >= 1 else max(2, step_decimals(step)))
+        return "%.*f %s" % (step_decimals(step), v, self._cost_unit[0])
+
+    _cost_unit = ("Wh", 3600.0)
+
+    def _render_cost(self) -> None:
+        cfg = self._cost_cfg()
+        price, cur = cfg["energy_price"], cfg["currency"]
+        now = time.time()
+        sig = (self.cost_days, price, cur, int(now // 60), tuple(self.energy_hours), tuple(self.energy_days))
+        if sig == self._cost_sig:
+            return
+        self._cost_sig = sig
+        slots = (hour_slots(self.energy_hours, 24, now) if self.cost_days == 1
+                 else day_slots(self.energy_days, self.cost_days, now))
+        priced = price > 0
+        tops = [(s.jobs_j or 0) + (s.other_j or 0) for s in slots]
+        if priced:
+            per = J_PER_KWH / price  # joules per currency unit
+        else:
+            self._cost_unit = ("kWh", J_PER_KWH) if max(tops + [0]) >= 1000 * 3600 else ("Wh", 3600.0)
+            per = self._cost_unit[1]
+        money = lambda j: fmt_money_fine(j / J_PER_KWH * price, cur)  # noqa: E731
+
+        def show(j: float) -> str:
+            return "%s (%s)" % (money(j), fmt_energy(j)) if priced else fmt_energy(j)
+
+        bars = []
+        for s in slots:
+            if s.jobs_j is None and s.other_j is None:
+                text = "%s · nothing recorded" % s.when
+                bars.append(Bar((None, None), s.axis, text, text))
+                continue
+            total = (s.jobs_j or 0) + (s.other_j or 0)
+            when = s.when + (" (so far)" if s.current else "")
+            text = "%s · %s · queued jobs %s" % (when, show(total), money(s.jobs_j or 0) if priced
+                                                  else fmt_energy(s.jobs_j or 0))
+            tip = "%s\n%s\nQueued jobs %s\nNot queued %s" % (when, show(total), show(s.jobs_j or 0),
+                                                           show(s.other_j or 0))
+            bars.append(Bar(((s.jobs_j or 0) / per, (s.other_j or 0) / per), s.axis, text, tip))
+        self.c_cost.empty_text = "nothing recorded yet" if self.energy_days else "measured from now on"
+        self.c_cost.set_bars(bars)
+
+        span = "the last 24 h" if self.cost_days == 1 else "the last %d days" % self.cost_days
+        jobs = sum(s.jobs_j or 0 for s in slots)
+        other = sum(s.other_j or 0 for s in slots)
+        recorded = any(s.jobs_j is not None or s.other_j is not None for s in slots)
+        set_text(self.card_cost.title, "Cost" if priced else "Energy")
+        self.card_cost.set_default_readout("%s in %s" % (show(jobs + other), span) if recorded else "")
+        for fig, j in zip(self.card_cost.figures, (jobs, other)):
+            set_text(fig, (fmt_cost(j, cfg) if priced else fmt_energy(j)) if recorded else "—")
+        if priced:
+            unit = fmt_money(price, cur, max(2, step_decimals(price)))
+            set_text(self.cost_sub, "What the GPU board used, at %s per kWh, by the hour or by the day. The rest of "
+                                    "the computer is not included." % unit)
+        else:
+            set_text(self.cost_sub, "What the GPU board used, by the hour or by the day. Set your electricity price "
+                                    "on the Policy page to see what it costs.")
+
     def _on_jobs(self, check: Gtk.CheckButton) -> None:
         self._save_pref("chart_jobs", check.get_active())
         self._render_charts()
@@ -235,16 +344,23 @@ class MonitorPage(Gtk.Box):
                      % _fmt_secs(self.window_s / self.BUCKETS))
         else:
             set_text(self.live_title, "Live")
-            set_text(self.live_sub, "Sampled about once a second since this window opened.")
+            set_text(self.live_sub, "Sampled about once a second while this window is open; before it opened, "
+                                    "every 5 s from what gpuq recorded.")
 
     def _series_rows(self) -> List[tuple]:
         """(ts, util, used, queued, other, temp, power) for the selected range, VRAM in MB:
         this window's own samples for short ranges, stored ones averaged for long ones."""
-        if not self._long():
-            return [(s["ts"], s["util"], s["used"], s["queued"], s["other"], s["temp"], s["power"])
-                    for s in self.samples]
-        width = self.window_s / self.BUCKETS
         tele = self.telemetry
+        if not self._long():
+            live = [(s["ts"], s["util"], s["used"], s["queued"], s["other"], s["temp"], s["power"])
+                    for s in self.samples]
+            # before this window's first sample: the ones gpuq stored (every 5 s), e.g. from before a restart
+            first = live[0][0] if live else time.time()
+            lo = bisect.bisect_left(tele, (time.time() - self.window_s - 10,))
+            hi = bisect.bisect_left(tele, (first - 0.5,))
+            return [(t, u, used, q, None if used is None or q is None else max(0, used - q), temp, pw)
+                    for t, u, used, q, temp, pw in tele[lo:hi]] + live
+        width = self.window_s / self.BUCKETS
         key = (len(tele), tele[-1][0] if tele else None, width)
         if self._bucketed[0] != key:
             since = time.time() - self.window_s - width
@@ -332,12 +448,15 @@ class MonitorPage(Gtk.Box):
         set_text(row.sm, "%d%% SM" % p["sm_util"] if p.get("sm_util") is not None else "idle")
 
     # --------------------------------------------------------------- update
-    def update(self, st: dict, telemetry: Optional[List[tuple]] = None, history: Optional[List[dict]] = None) -> None:
+    def update(self, st: dict, telemetry: Optional[List[tuple]] = None, history: Optional[List[dict]] = None,
+               energy: Optional[Tuple[List[tuple], List[tuple]]] = None) -> None:
         self.last_status = st
         if telemetry is not None:
             self.telemetry = telemetry
         if history is not None:
             self.history = history
+        if energy is not None:
+            self.energy_hours, self.energy_days = energy
         g, pol = st["gpu"], st["policy"]
         procs = st["processes"]
         queued_mb = sum(p["vram_mb"] for p in procs if p["job_id"])
@@ -377,6 +496,7 @@ class MonitorPage(Gtk.Box):
 
         # charts
         self._render_charts()
+        self._render_cost()
         self.card_util.set_default_readout("now %s" % ("—" if g["util"] is None else "%d%%" % g["util"]))
         self.card_vram.set_default_readout("now %s of %s" % (gb(used), gb(total)))
         self.card_temp.set_default_readout("now %s" % ("—" if g["temp_c"] is None else "%d °C" % g["temp_c"]))

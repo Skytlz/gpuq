@@ -100,6 +100,7 @@ class MainWindow(Adw.ApplicationWindow):
         narrow.add_setter(self.monitor.live_head, "orientation", Gtk.Orientation.VERTICAL)
         narrow.add_setter(self.monitor.live_controls, "orientation", Gtk.Orientation.VERTICAL)
         narrow.add_setter(self.monitor.live_ranges, "orientation", Gtk.Orientation.VERTICAL)
+        narrow.add_setter(self.monitor.cost_head, "orientation", Gtk.Orientation.VERTICAL)
         self.add_breakpoint(narrow)
 
         for name, cb, accels in (("refresh", lambda *_: self.poller.refresh_now(), ["<Control>r", "F5"]),
@@ -135,7 +136,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.last_status = st
         self.total_mb = st["gpu"]["total_mb"] or 0
         self.profiles = snap.profiles
-        self.monitor.update(st, snap.telemetry, snap.history)
+        self.monitor.update(st, snap.telemetry, snap.history, (snap.energy_hours, snap.energy_days))
         self.queue.update(st)
         self._update_pause_button(st)
         self.log.update(snap.history)

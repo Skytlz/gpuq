@@ -93,8 +93,10 @@ The Monitor page charts GPU use, VRAM, temperature and power over the last 1, 5
 or 15 minutes from the app's own samples (about one a second), or over the last
 1, 6 or 24 hours from the samples gpuq keeps: every gpuq process that runs a
 scheduling pass (the app, and any job waiting or running) records the GPU every
-5 s, and the last 25 hours are kept. While neither the app nor any job is around,
-nothing is recorded, and the charts show a gap. **Show jobs** marks each job's run
+5 s, and the last 25 hours are kept. The short ranges also show those stored
+samples for the time before the window opened, so they survive restarting the
+app. While neither the app nor any job is around, nothing is recorded, and the
+charts show a gap. **Show jobs** marks each job's run
 in a strip above the charts, with lines where it started and stopped; hovering a
 job names it, and the crosshair lists the jobs running at that moment.
 
@@ -213,8 +215,9 @@ alone, not the rest of the computer.
 Set your electricity price to see costs: `gpuq config energy_price=0.15
 currency=$` (any symbol or code: `€`, `£`, `kr`, ...), or **Electricity** on the
 app's Policy page. Costs are always worked out at the price set now, also for
-past jobs. The Monitor shows the energy and cost of today and this month, the Job
-Log and job details show each job's, `gpuq status` shows today, this month and the
+past jobs. The Monitor shows the energy and cost of today and this month, and a
+chart of it per hour (the last 24 h) or per day (the last 7 or 30 days), queued
+jobs stacked under everything else; the Job Log and job details show each job's, `gpuq status` shows today, this month and the
 total, `gpuq history` has an ENERGY column, and `gpuq energy [--days N]` lists
 each day with the part jobs used.
 

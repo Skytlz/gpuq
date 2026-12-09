@@ -317,7 +317,7 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
         conn.execute("SELECT * FROM job_samples").fetchall()
         conn.execute("SELECT queue_pos FROM jobs").fetchall()
         conn.close()
@@ -491,7 +491,7 @@ class QueueControls(Base):
         r = self.gpuq("status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
         conn.close()
@@ -1064,6 +1064,28 @@ class Energy(Base):
             self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
             q.db.close()
 
+    def test_energy_is_kept_per_hour_too_and_hours_add_up_to_the_day(self):
+        from unittest import mock
+
+        from gpuq.energy import day_of, hour_start
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=1_000_000)
+            q = self.queue()
+            with q.db.tx() as c:  # counted before there were hours (or by a gpuq that keeps days only)
+                c.execute("INSERT INTO energy_days (day, gpu_j, jobs_j) VALUES (?, 5000, 1200)", (day_of(time.time()),))
+            q.schedule_pass()
+            self.gpu(energy_mj=1_000_000 + 1_800_000)
+            self.next_tick()
+            q.schedule_pass()
+            hours = q.energy_hours(time.time() - 86400)
+            day = q.energy_days(1)[0]
+            q.db.close()
+        self.assertAlmostEqual(sum(h[1] for h in hours), day["gpu_j"], delta=0.01)
+        self.assertAlmostEqual(day["gpu_j"], 5000 + 1800, delta=1)
+        self.assertAlmostEqual(sum(h[2] for h in hours), 1200, delta=0.01)
+        self.assertEqual(hours[-1][0], hour_start(time.time()))
+
     def test_without_a_counter_power_is_integrated_over_short_gaps_only(self):
         from unittest import mock
 
@@ -1140,6 +1162,32 @@ class ChartHelpers(unittest.TestCase):
         self.assertEqual(e.fmt_energy_cost(3.6e6, {"energy_price": 0.15, "currency": "$"}), "1.00 kWh · $0.15")
         self.assertEqual(e.fmt_energy_cost(3.6e6, {"energy_price": 0, "currency": "$"}), "1.00 kWh")
 
+    def test_spans_split_by_the_hour_and_chart_slots(self):
+        from gpuq import energy as e
+
+        h = e.hour_start(time.mktime((2026, 12, 8, 14, 0, 0, 0, 0, -1)))
+        self.assertEqual(e.hour_start(h + 1799.5), h)
+        self.assertEqual(e.split_hours(h - 900, h + 2700), [(h - 3600, 0.25), (h, 0.75)])
+        now = h + 600
+        hours = e.hour_slots([(h, 7200, 3600), (h - 7200, 1800, 0)], 24, now)
+        self.assertEqual(len(hours), 24)
+        self.assertEqual((hours[-1].start, hours[-1].jobs_j, hours[-1].other_j, hours[-1].current), (h, 3600, 3600, True))
+        self.assertEqual((hours[-3].jobs_j, hours[-3].other_j), (0, 1800))
+        self.assertIsNone(hours[-2].jobs_j)  # nothing recorded
+        self.assertEqual(hours[-1].when, "14:00–15:00")
+        self.assertEqual(hours[0].when, "yesterday 15:00–16:00")
+        self.assertEqual([s.axis for s in hours if s.axis], ["18:00", "00:00", "06:00", "12:00"])
+        days = e.day_slots([("2026-12-08", 3.6e6, 1.8e6), ("2026-12-01", 100, 0)], 30, now)
+        self.assertEqual((len(days), days[-1].axis, days[-1].other_j, days[-1].current), (30, "Today", 1.8e6, True))
+        self.assertEqual(days[-8].when, "Tue Dec 1")
+        self.assertEqual(days[-8].axis, "Dec 1")
+        self.assertEqual(e.day_of(days[0].start), "2026-11-09")
+        week = e.day_slots([], 7, now)
+        self.assertEqual([s.axis for s in week], ["Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Today"])
+        self.assertEqual((e.step_decimals(0.25), e.step_decimals(0.002), e.step_decimals(50)), (2, 3, 0))
+        self.assertEqual(e.fmt_money_fine(0.0123, "$"), "$0.012")
+        self.assertEqual(e.fmt_money_fine(0.42, "€"), "€0.42")
+
     def test_spans_split_at_local_midnight(self):
         from gpuq.energy import split_days
 
@@ -1181,6 +1229,25 @@ class GuiHelpers(unittest.TestCase):
         self.assertEqual(self.charts.time_step(900), 300)
         self.assertEqual(self.charts._fmt_span(120), "2 min")
         self.assertEqual(self.charts._fmt_span(45), "45 s")
+
+    def test_bar_chart_draws_stacks_and_gaps(self):
+        import cairo
+
+        chart = self.charts.BarChart("test", lambda v, step: "%g" % v)
+        chart.set_bars([self.charts.Bar((None, None), "a", "none", "none"),
+                        self.charts.Bar((2.0, 1.0), None, "two and one", "tip"),
+                        self.charts.Bar((0.0, 0.004), "c", "a sliver", "tip")])
+        seen = []
+        chart.on_cursor = seen.append
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 300, 170)
+        chart._draw(chart, cairo.Context(surf), 300, 170)
+        px, py, pw, ph = chart._plot
+        self.assertEqual(chart._slot_at(px + pw / 2), 1)
+        self.assertIsNone(chart._slot_at(px - 1))
+        chart._set_cursor(1)
+        self.assertEqual(seen[-1], "two and one")
+        chart.set_bars([])
+        chart._draw(chart, cairo.Context(surf), 300, 170)  # the empty state
 
     def test_formatters(self):
         w = self.widgets

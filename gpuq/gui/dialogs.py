@@ -25,7 +25,8 @@ from ..energy import fmt_cost, fmt_energy  # noqa: E402
 # ------------------------------------------------------------- app prefs
 
 PREFS_DEFAULTS = {"refresh_s": 1.0, "notify": True,
-                  "chart_range": 300, "chart_jobs": True}  # the Monitor page's range and job overlay
+                  "chart_range": 300, "chart_jobs": True,  # the Monitor page's range and job overlay
+                  "cost_range": 1}  # ...and its electricity chart's, in days (1: the last 24 h by hour)
 
 
 def prefs_path() -> str:

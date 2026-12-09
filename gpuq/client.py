@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from . import config, procs
 from .db import DB
-from .energy import day_of, split_days
+from .energy import day_of, day_start, hour_start, split_days, split_hours
 from .nvml import GpuSnapshot, get_probe
 from .scheduler import JobView, Policy, plan, simulate
 from .units import fmt_mb
@@ -173,6 +173,7 @@ GPU_SAMPLE_KEEP_S = 25 * 3600     # a full 24 h window, and some
 
 
 ENERGY_GAP_S = 30.0  # without an energy counter, power is integrated over gaps up to this long only
+ENERGY_HOURS_KEEP_S = 32 * 86400
 
 
 def _account_energy(c: sqlite3.Connection, snap: GpuSnapshot, running: List[sqlite3.Row],
@@ -225,6 +226,32 @@ def _account_energy(c: sqlite3.Connection, snap: GpuSnapshot, running: List[sqli
                ON CONFLICT(day) DO UPDATE SET gpu_j = gpu_j + excluded.gpu_j, jobs_j = jobs_j + excluded.jobs_j""",
             (day, joules * frac, to_jobs * frac),
         )
+    for hour, frac in split_hours(last_ts, now):
+        _add_hour(c, hour, joules * frac, to_jobs * frac)
+    _hours_follow_day(c, now)
+    c.execute("DELETE FROM energy_hours WHERE hour < ?", (now - ENERGY_HOURS_KEEP_S,))
+
+
+def _add_hour(c: sqlite3.Connection, hour: int, gpu_j: float, jobs_j: float) -> None:
+    c.execute(
+        """INSERT INTO energy_hours (hour, gpu_j, jobs_j) VALUES (?, ?, ?)
+           ON CONFLICT(hour) DO UPDATE SET gpu_j = gpu_j + excluded.gpu_j, jobs_j = jobs_j + excluded.jobs_j""",
+        (hour, gpu_j, jobs_j),
+    )
+
+
+def _hours_follow_day(c: sqlite3.Connection, now: float) -> None:
+    """Keep today's hours adding up to today's total. Energy counted before there were
+    hours, or by a gpuq that keeps days only (a process started before an update), goes
+    to the current hour."""
+    day = c.execute("SELECT gpu_j, jobs_j FROM energy_days WHERE day=?", (day_of(now),)).fetchone()
+    if day is None:
+        return
+    hours = c.execute("SELECT COALESCE(SUM(gpu_j), 0), COALESCE(SUM(jobs_j), 0) FROM energy_hours WHERE hour >= ?",
+                      (int(day_start(now)),)).fetchone()
+    more_gpu, more_jobs = day[0] - hours[0], day[1] - hours[1]
+    if more_gpu > 0.5 or more_jobs > 0.5:
+        _add_hour(c, hour_start(now), max(0.0, more_gpu), max(0.0, more_jobs))
 
 
 def _record_gpu(c: sqlite3.Connection, snap: GpuSnapshot, queued_mb: int) -> None:
@@ -618,6 +645,11 @@ class Queue:
         out.update(since=first, energy_price=float(self.cfg.get("energy_price") or 0),
                    currency=self.cfg.get("currency", "$"))
         return out
+
+    def energy_hours(self, since: float) -> List[tuple]:
+        """(hour start, gpu_j, jobs_j) for the hours since ``since``, oldest first."""
+        return [tuple(r) for r in self.db.conn.execute(
+            "SELECT hour, gpu_j, jobs_j FROM energy_hours WHERE hour >= ? ORDER BY hour", (int(since),))]
 
     def energy_days(self, days: int) -> List[sqlite3.Row]:
         """The last ``days`` days with energy recorded, newest first."""

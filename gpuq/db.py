@@ -78,6 +78,13 @@ CREATE TABLE IF NOT EXISTS gpu_samples (
 );
 CREATE INDEX IF NOT EXISTS gpu_samples_ts ON gpu_samples(ts);
 
+-- GPU energy per local hour (its start, epoch seconds), kept 32 days, for the app's chart.
+CREATE TABLE IF NOT EXISTS energy_hours (
+    hour    INTEGER PRIMARY KEY,
+    gpu_j   REAL NOT NULL DEFAULT 0,
+    jobs_j  REAL NOT NULL DEFAULT 0
+);
+
 -- GPU energy per local day (YYYY-MM-DD), all of it and the part that went to jobs, in joules.
 CREATE TABLE IF NOT EXISTS energy_days (
     day     TEXT PRIMARY KEY,
@@ -114,8 +121,8 @@ CREATE TABLE IF NOT EXISTS profiles (
 # Columns added after the first release, by name. Versions 4 (jobs.cancel_ts, Windows
 # port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
 # database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
-# 8: gpu_samples. 9: energy_days, jobs.energy_j.
-SCHEMA_VERSION = 9
+# 8: gpu_samples. 9: energy_days, jobs.energy_j. 10: energy_hours.
+SCHEMA_VERSION = 10
 ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"),
                  ("energy_j", "REAL"))
 

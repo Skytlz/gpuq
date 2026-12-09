@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import gi
 
@@ -553,6 +553,167 @@ class TimeChart(_Chart):
             cr.set_source_rgba(*self.ink(0.9 if hot else 0.5))
             cr.fill()
         cr.restore()
+
+
+class Bar(NamedTuple):
+    values: Sequence[Optional[float]]  # one per series slot, stacked from the baseline; all None: no data
+    axis: Optional[str]                # label under the axis, if any
+    text: str                          # the readout while it is hovered or selected
+    tip: str                           # its tooltip
+
+
+class BarChart(_Chart):
+    """Stacked columns, one per hour or day, with one y-axis from zero.
+
+    Thin bars with a 2px surface gap between neighbours and between stacked segments;
+    the top of each stack is rounded (4px) and its base sits square on the baseline. The
+    bar under the pointer (or chosen with the arrow keys) is shaded, described through
+    ``on_cursor`` and in its tooltip.
+    """
+
+    PAD_T, PAD_R, AXIS_H = 8, 10, 18
+    MAX_BAR, RADIUS, GAP = 28, 4, 2
+
+    def __init__(self, accessible_label: str, fmt_tick: Callable[[float, float], str], height: int = 170):
+        super().__init__(accessible_label)
+        self.fmt_tick = fmt_tick  # (value, tick step) -> label
+        self.bars: List[Bar] = []
+        self.cursor: Optional[int] = None
+        self.on_cursor: Optional[Callable[[Optional[str]], None]] = None
+        self.empty_text = "nothing recorded yet"
+        self._plot = (0.0, 0.0, 1.0, 1.0)
+        self.set_content_height(height)
+        self.set_hexpand(True)
+        self.set_focusable(True)
+        self.set_has_tooltip(True)
+        self.connect("query-tooltip", self._on_tooltip)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", lambda _c, x, _y: self._set_cursor(self._slot_at(x)))
+        motion.connect("leave", lambda *_: self._set_cursor(None))
+        self.add_controller(motion)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key)
+        self.add_controller(keys)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", lambda *_: self._set_cursor(len(self.bars) - 1 if self.bars else None))
+        focus.connect("leave", lambda *_: self._set_cursor(None))
+        self.add_controller(focus)
+
+    def set_bars(self, bars: List[Bar]) -> None:
+        self.bars = list(bars)
+        if self.cursor is not None and self.cursor >= len(self.bars):
+            self.cursor = None
+        self.queue_draw()
+        self._report()
+
+    # --------------------------------------------------------- interaction
+    def _slot_at(self, x: float) -> Optional[int]:
+        px, _py, pw, _ph = self._plot
+        if not self.bars or not (px <= x < px + pw):
+            return None
+        return min(len(self.bars) - 1, int((x - px) / (pw / len(self.bars))))
+
+    def _on_tooltip(self, _w, x, _y, _kbd, tooltip) -> bool:
+        i = self._slot_at(x)
+        if i is None:
+            return False
+        tooltip.set_text(self.bars[i].tip)
+        return True
+
+    def _on_key(self, _ctrl, keyval, _code, _state):
+        n = len(self.bars)
+        if not n:
+            return False
+        cur = self.cursor if self.cursor is not None else n - 1
+        moves = {Gdk.KEY_Left: cur - 1, Gdk.KEY_Right: cur + 1, Gdk.KEY_Home: 0, Gdk.KEY_End: n - 1}
+        if keyval not in moves:
+            return False
+        self._set_cursor(max(0, min(n - 1, moves[keyval])))
+        return True
+
+    def _set_cursor(self, idx: Optional[int]) -> None:
+        if idx != self.cursor:
+            self.cursor = idx
+            self.queue_draw()
+            self._report()
+
+    def _report(self) -> None:
+        if self.on_cursor is not None:
+            self.on_cursor(self.bars[self.cursor].text if self.cursor is not None and self.bars else None)
+
+    # ------------------------------------------------------------- drawing
+    def _draw(self, _area, cr, width, height):
+        tops = [sum(v for v in b.values if v) if any(v is not None for v in b.values) else None for b in self.bars]
+        hi = max([t for t in tops if t is not None] + [0.0])
+        step = nice_step(hi if hi > 0 else 1.0)
+        hi = max(step, math.ceil(hi / step - 1e-9) * step)
+        ticks = [k * step for k in range(int(round(hi / step)) + 1)]
+        gutter = max(self.layout(self.fmt_tick(t, step)).get_pixel_size()[0] for t in ticks) + 8
+        px, py = gutter, self.PAD_T
+        pw, ph = max(10, width - gutter - self.PAD_R), max(10, height - py - self.AXIS_H)
+        self._plot = (px, py, pw, ph)
+
+        def y_of(v: float) -> float:
+            return py + ph * (1 - v / hi)
+
+        n = len(self.bars)
+        slot = pw / max(1, n)
+        if self.cursor is not None and n:  # hover band behind the chosen slot
+            cr.set_source_rgba(*self.ink(0.06))
+            cr.rectangle(px + self.cursor * slot, py, slot, ph)
+            cr.fill()
+
+        cr.set_line_width(1)
+        for t in ticks:
+            yy = round(y_of(t)) + 0.5
+            cr.set_source_rgba(*self.ink(0.22 if t == 0 else 0.08))
+            cr.move_to(px, yy)
+            cr.line_to(px + pw, yy)
+            cr.stroke()
+            self.text(cr, self.fmt_tick(t, step), px - 6, yy - 8, align="right")
+
+        taken: List[Tuple[float, float]] = []
+        for i, b in enumerate(self.bars):
+            if not b.axis:
+                continue
+            w = self.layout(b.axis).get_pixel_size()[0]
+            x = min(max(px + (i + 0.5) * slot - w / 2, px), px + pw - w)
+            if any(x < r + 10 and x + w > l - 10 for l, r in taken):
+                continue
+            taken.append((x, x + w))
+            self.text(cr, b.axis, x, py + ph + 3)
+
+        if all(t is None for t in tops):
+            self.text(cr, self.empty_text, px + pw / 2, py + ph / 2 - 8, align="center")
+            return
+
+        bw = min(self.MAX_BAR, max(1.0, slot - max(self.GAP, slot * 0.3)))
+        base = round(y_of(0))
+        for i, b in enumerate(self.bars):
+            if tops[i] is None or tops[i] <= 0:
+                continue
+            x = px + (i + 0.5) * slot - bw / 2
+            last = max(k for k, v in enumerate(b.values) if v)
+            acc, bottom = 0.0, float(base)
+            for k, v in enumerate(b.values):
+                if not v:
+                    continue
+                acc += v
+                top = min(bottom - 1, y_of(acc))  # at least 1px, so a sliver still shows
+                cr.set_source_rgba(*color("series", k))
+                if k == last:
+                    r = min(self.RADIUS, bw / 2, bottom - top)
+                    cr.new_path()
+                    cr.move_to(x, bottom)
+                    cr.line_to(x, top + r)
+                    cr.arc(x + r, top + r, r, math.pi, 3 * math.pi / 2)
+                    cr.arc(x + bw - r, top + r, r, 3 * math.pi / 2, 2 * math.pi)
+                    cr.line_to(x + bw, bottom)
+                    cr.close_path()
+                else:
+                    cr.rectangle(x, top, bw, bottom - top)
+                cr.fill()
+                bottom = top - self.GAP  # the surface shows between stacked segments
 
 
 def _fmt_dur(s: float) -> str:

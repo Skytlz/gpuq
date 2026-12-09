@@ -29,6 +29,9 @@ class Snapshot:
     # GPU-wide samples of the last 25 h, oldest first: (ts, util, used_mb, queued_mb, temp_c, power_w)
     telemetry: List[tuple] = field(default_factory=list)
     error: Optional[str] = None
+    # GPU energy for the app's chart: (hour, gpu_j, jobs_j) of the last 25 h, (day, gpu_j, jobs_j) of 31 days
+    energy_hours: List[tuple] = field(default_factory=list)
+    energy_days: List[tuple] = field(default_factory=list)
 
 
 class Poller(threading.Thread):
@@ -88,7 +91,9 @@ class Poller(threading.Thread):
                 history = [dict(r) for r in conn.execute(
                     "SELECT * FROM jobs WHERE state NOT IN ('waiting','running') ORDER BY id DESC LIMIT 500")]
                 profiles = [dict(r) for r in conn.execute("SELECT * FROM profiles ORDER BY id DESC LIMIT 200")]
-                snap = Snapshot(time.time(), status, history, profiles, self._read_telemetry(q))
+                snap = Snapshot(time.time(), status, history, profiles, self._read_telemetry(q),
+                                energy_hours=q.energy_hours(time.time() - 25 * 3600),
+                                energy_days=[tuple(r) for r in q.energy_days(31)])
             except Exception as e:
                 snap = Snapshot(time.time(), error="%s: %s" % (type(e).__name__, e))
                 if q is not None:
