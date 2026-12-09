@@ -45,6 +45,7 @@ def process_alive(pid):
         return procs.is_alive(pid)
     return os.path.exists("/proc/%d" % pid) and open("/proc/%d/stat" % pid).read().split()[2] != "Z"
 
+
 FAKE_TORCH_INIT = "from . import cuda\n"
 FAKE_TORCH_CUDA = textwrap.dedent(
     """
@@ -458,6 +459,18 @@ class WindowsStop(Base):
         self.assertEqual(rc, 5, err + "\nlog: " + text)  # KeyboardInterrupt reached the program: it saved and exited
         self.assertIn("saved", text)
         self.assertFalse(process_alive(job["child_pid"]))
+
+    def test_cancel_works_without_a_console(self):
+        # Started detached, as an app might: gpuq gives the command a hidden console of its
+        # own, attaches to it to send Ctrl+Break, and still passes the command's output on.
+        p = self.spawn(GPUQ + ["run", "--vram", "1G", "--util", "10", "--", sys.executable, "-c", self.CHILD],
+                       creationflags=subprocess.DETACHED_PROCESS)
+        job = self._running_job()
+        time.sleep(1.0)
+        subprocess.run(GPUQ + ["cancel", str(job["id"])], env=self.env, capture_output=True, text=True)
+        rc, out, err = self.wait_all([p], timeout=60)[0]
+        self.assertEqual(rc, 5, err)
+        self.assertIn("saved", out)
 
     def test_ctrl_break_to_gpuq_run_is_passed_on(self):
         r = subprocess.run([sys.executable, "-c", BREAK_HELPER] + GPUQ + ["run", "--vram", "1G", "--util", "10", "--",

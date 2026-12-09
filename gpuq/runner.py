@@ -11,6 +11,7 @@ import shlex
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -45,6 +46,9 @@ class _Child:
     process group. Windows: started suspended in a new process group, placed in a Job
     Object that dies with the wrapper, then resumed; stopped with Ctrl+Break (which the
     guard turns into KeyboardInterrupt) and, if need be, by terminating the Job Object.
+    Ctrl+Break needs a console shared with the command: if gpuq has none (started
+    detached, or by pythonw), the command gets a hidden console of its own, which gpuq
+    attaches to for the moment it sends Ctrl+Break.
     """
 
     def __init__(self, cmd: List[str], env: dict, out, new_session: bool = False):
@@ -52,9 +56,14 @@ class _Child:
         kw = dict(env=env, stdout=out, stderr=subprocess.STDOUT if out else None)
         if IS_WIN:
             env["GPUQ_BREAK_INTERRUPT"] = "1"
+            flags = winapi.CREATE_SUSPENDED | winapi.CREATE_NEW_PROCESS_GROUP
+            self.shares_console = winapi.has_console()
+            if not self.shares_console:
+                flags |= winapi.CREATE_NO_WINDOW  # its own hidden console, not a new window
+                if out is None:  # a new console would take its output: pass ours on explicitly
+                    kw.update(stdout=_std_handle(sys.stdout), stderr=_std_handle(sys.stderr))
             self.job = winapi.Job()
-            self.proc = subprocess.Popen(
-                cmd, creationflags=winapi.CREATE_SUSPENDED | winapi.CREATE_NEW_PROCESS_GROUP, **kw)
+            self.proc = subprocess.Popen(cmd, creationflags=flags, **kw)
             try:
                 self.job.assign(self.proc.pid)
             except OSError as e:
@@ -62,7 +71,6 @@ class _Child:
             if winapi.resume(self.proc.pid) == 0:
                 self.proc.kill()
                 raise OSError("could not resume the suspended process")
-            self.can_break = winapi.has_console()
         else:
             self.proc = subprocess.Popen(cmd, start_new_session=new_session, preexec_fn=_pdeathsig, **kw)
         self.pid = self.proc.pid
@@ -81,8 +89,9 @@ class _Child:
         """The Ctrl+C equivalent: lets the program save and exit."""
         if not IS_WIN:
             self.send(signal.SIGINT)
-        elif not (self.can_break and winapi.send_break(self.pid)):
-            self.kill()  # no console to deliver Ctrl+Break through
+        elif self.proc.poll() is None and not winapi.send_break(self.pid, attach=not self.shares_console):
+            log("could not send Ctrl+Break to pid %d; terminating it" % self.pid)
+            self.kill()
 
     def kill(self) -> None:
         if not IS_WIN:
@@ -94,6 +103,14 @@ class _Child:
         if self.job is not None:
             self.job.close()  # anything the command left running dies with the job
             self.job = None
+
+
+def _std_handle(stream):
+    """Our stdout/stderr for a child, or DEVNULL if we have none (pythonw)."""
+    try:
+        return stream.fileno() if stream is not None else subprocess.DEVNULL
+    except (OSError, ValueError, AttributeError):
+        return subprocess.DEVNULL
 
 
 class _Escalation:

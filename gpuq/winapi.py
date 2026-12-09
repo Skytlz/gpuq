@@ -89,6 +89,9 @@ def _bind():
         ("AssignProcessToJobObject", B, [H, H]),
         ("TerminateJobObject", B, [H, ctypes.c_uint]),
         ("GetConsoleProcessList", D, [_P(D), D]),
+        ("AttachConsole", B, [D]),
+        ("FreeConsole", B, []),
+        ("GenerateConsoleCtrlEvent", B, [D, D]),
     ):
         fn = getattr(k, name)
         fn.restype, fn.argtypes = res, args
@@ -302,13 +305,24 @@ def has_console() -> bool:
     return _k32.GetConsoleProcessList(buf, 4) > 0
 
 
-def send_break(pid: int) -> bool:
-    """Ctrl+Break to the process group led by ``pid`` (it must share our console)."""
-    try:
-        os.kill(pid, signal.CTRL_BREAK_EVENT)
-        return True
-    except OSError:
+def send_break(pid: int, attach: bool = False) -> bool:
+    """Ctrl+Break to the process group led by ``pid``.
+
+    The sender must share the target's console. With ``attach`` (for a process that has
+    no console of its own), attach to the target's console just for the call.
+    """
+    if not attach:
+        try:
+            os.kill(pid, signal.CTRL_BREAK_EVENT)
+            return True
+        except OSError:
+            return False
+    if not _k32.AttachConsole(pid):
         return False
+    try:
+        return bool(_k32.GenerateConsoleCtrlEvent(signal.CTRL_BREAK_EVENT, pid))
+    finally:
+        _k32.FreeConsole()
 
 
 # ------------------------------------------------------------------ user environment
