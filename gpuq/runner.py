@@ -385,8 +385,11 @@ def hold_job(jid: int) -> int:
             log("job %d not started (%s)" % (jid, state))
         return _waited_exit(state)
     drop_spec(jid)
+    # Our own output already is the job's log (relaunch): the command inherits it, so both
+    # write through one handle. Two handles to the file would overwrite each other on
+    # Windows, where appending isn't atomic.
     return _run_admitted(q, jid, list(spec["argv"]), dict(spec.get("env") or os.environ), est,
-                         bool(spec.get("hard_limit")), spec.get("log_path"))
+                         bool(spec.get("hard_limit")), None)
 
 
 def _waited_exit(state: str) -> int:

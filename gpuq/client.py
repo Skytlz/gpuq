@@ -261,6 +261,13 @@ class Queue:
 
     def _note_boot(self, c: sqlite3.Connection) -> bool:
         """Record the current boot; True if it differs from the last one the queue saw."""
+        bid = procs.boot_id()
+        if bid is not None:
+            seen = _qs_get(c, "boot_id")
+            if seen != bid:
+                _qs_set(c, "boot_id", bid)
+                return seen is not None
+            return False
         boot = procs.boot_time()
         seen = _qs_get(c, "boot")
         if boot and (seen is None or abs(float(seen) - boot) > BOOT_SLACK_S):

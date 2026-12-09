@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 
--- The queue as a whole: paused / paused_since / paused_reason, and boot (last boot seen).
+-- The queue as a whole: paused / paused_since / paused_reason, and boot_id or boot (the last boot seen).
 CREATE TABLE IF NOT EXISTS queue_state (
     key   TEXT PRIMARY KEY,
     value TEXT

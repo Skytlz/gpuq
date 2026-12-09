@@ -16,7 +16,20 @@ if os.name == "nt":
 else:
     from .proc_linux import ancestors, cmdline, comm, is_alive, parent, start_time
 
-__all__ = ["ancestors", "belongs_to", "boot_time", "cmdline", "comm", "is_alive", "parent", "start_time"]
+__all__ = ["ancestors", "belongs_to", "boot_id", "boot_time", "cmdline", "comm", "is_alive", "parent", "start_time"]
+
+
+def boot_id():
+    """An identifier unique to this boot, or None where there is none (Windows: compare
+    boot_time()). Linux's is exact; its boot_time() moves when the clock is set."""
+    fake = os.environ.get("GPUQ_FAKE_BOOT_TIME")
+    if fake:
+        return "fake-" + fake
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
 
 
 def boot_time() -> float:
