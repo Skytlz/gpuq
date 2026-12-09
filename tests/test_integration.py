@@ -148,6 +148,23 @@ class RunWrapper(Base):
         self.assertEqual(rc, 7)
         self.assertEqual(self.jobs()[0]["state"], "failed")
 
+    def test_cancelled_running_job_is_recorded_as_cancelled(self):
+        # Not as "failed": it stopped because it was asked to (SIGTERM / Ctrl+Break).
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+        p = self.spawn(GPUQ + ["run", "--vram", "1G", "--util", "10", "--", sys.executable, "-c",
+                               "import time; time.sleep(60)"], **kw)
+        js = []
+        for _ in range(100):
+            js = self.jobs()
+            if js and js[0]["child_pid"]:
+                break
+            time.sleep(0.1)
+        time.sleep(0.5)
+        subprocess.run(GPUQ + ["cancel", str(js[0]["id"])], env=self.env, capture_output=True, check=True)
+        rc, _, err = self.wait_all([p], timeout=60)[0]
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.jobs()[0]["state"], "cancelled", err)
+
     def test_cancel_waiting_job(self):
         first = self.spawn(GPUQ + ["run", "--exclusive", "--", sys.executable, "-c", "import time; time.sleep(3)"])
         time.sleep(0.6)

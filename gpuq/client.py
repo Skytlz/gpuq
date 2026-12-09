@@ -128,10 +128,13 @@ class Queue:
     def _reap(self, c: sqlite3.Connection) -> None:
         for row in c.execute("SELECT * FROM jobs WHERE state IN ('waiting','running')").fetchall():
             if not _job_alive(row):
-                c.execute(
-                    "UPDATE jobs SET state='lost', end_ts=?, note=COALESCE(note,'') || ? WHERE id=?",
-                    (time.time(), "owner process exited without releasing", row["id"]),
-                )
+                if row["cancel_ts"]:  # stopped by `gpuq cancel`, as asked
+                    c.execute("UPDATE jobs SET state='cancelled', end_ts=? WHERE id=?", (time.time(), row["id"]))
+                else:
+                    c.execute(
+                        "UPDATE jobs SET state='lost', end_ts=?, note=COALESCE(note,'') || ? WHERE id=?",
+                        (time.time(), "owner process exited without releasing", row["id"]),
+                    )
                 _summarize(c, row["id"])
 
     def schedule_pass(self) -> Tuple[GpuSnapshot, List[int]]:
@@ -230,8 +233,11 @@ class Queue:
     ) -> None:
         state = "done" if exit_code in (0, None) else "failed"
         with self.db.tx() as c:
+            row = c.execute("SELECT state, cancel_ts FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is not None and (row["state"] == "cancelled" or (row["cancel_ts"] and state == "failed")):
+                state = "cancelled"  # it stopped because it was asked to; a job that still succeeded stays done
             c.execute(
-                """UPDATE jobs SET state=CASE WHEN state='cancelled' THEN state ELSE ? END,
+                """UPDATE jobs SET state=?,
                        end_ts=?, exit_code=?,
                        peak_vram_mb=MAX(COALESCE(peak_vram_mb,0), COALESCE(?,0)),
                        mean_util=COALESCE(?, mean_util),
@@ -269,7 +275,7 @@ class Queue:
                 # gracefully (Ctrl+Break, then terminating it after a grace period).
                 c.execute("UPDATE jobs SET note=?, cancel_ts=? WHERE id=?", (reason, time.time(), job_id))
                 return "asked job %d's gpuq (pid %d) to stop it" % (job_id, row["pid"])
-            c.execute("UPDATE jobs SET note=? WHERE id=?", (reason, job_id))
+            c.execute("UPDATE jobs SET note=?, cancel_ts=? WHERE id=?", (reason, time.time(), job_id))
         try:
             os.kill(target, signal.SIGTERM)  # Windows: TerminateProcess
             return ("terminated pid %d" if os.name == "nt" else "sent SIGTERM to pid %d") % target
