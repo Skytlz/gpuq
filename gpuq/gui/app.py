@@ -258,6 +258,11 @@ class MainWindow(Adw.ApplicationWindow):
         d.connect("response", on_response)
         d.present(self)
 
+    def energy_cfg(self) -> dict:
+        """The electricity price and currency, as the last status reported them."""
+        en = (getattr(self, "last_status", None) or {}).get("energy") or {}
+        return {"energy_price": en.get("energy_price", 0.0), "currency": en.get("currency", "$")}
+
     def _update_pause_button(self, st: dict) -> None:
         paused = bool((st.get("queue") or {}).get("paused"))
         icon, tip = (("media-playback-start-symbolic", "Start the Queue") if paused

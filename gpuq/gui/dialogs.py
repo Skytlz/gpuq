@@ -20,6 +20,7 @@ from ..units import parse_duration_s, parse_size_mb, parse_util  # noqa: E402
 from .charts import Series, TimeChart, color  # noqa: E402
 from .poller import load_samples  # noqa: E402
 from .widgets import SOURCE, ChartCard, StatTile, clock, detail_row, dur, gb, label  # noqa: E402
+from ..energy import fmt_cost, fmt_energy  # noqa: E402
 
 # ------------------------------------------------------------- app prefs
 
@@ -93,10 +94,11 @@ class JobDetailsDialog(Adw.Dialog):
                       margin_start=18, margin_end=18)
 
         tiles = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, column_spacing=12,
-                            row_spacing=12, max_children_per_line=4, min_children_per_line=2)
+                            row_spacing=12, max_children_per_line=5, min_children_per_line=2)
         self.t_result, self.t_runtime = StatTile("Result"), StatTile("Runtime")
         self.t_vram, self.t_util = StatTile("Peak VRAM"), StatTile("Average GPU use")
-        for t in (self.t_result, self.t_runtime, self.t_vram, self.t_util):
+        self.t_energy = StatTile("Energy")
+        for t in (self.t_result, self.t_runtime, self.t_vram, self.t_util, self.t_energy):
             child = Gtk.FlowBoxChild(focusable=False)
             child.set_child(t)
             tiles.append(child)
@@ -159,6 +161,7 @@ class JobDetailsDialog(Adw.Dialog):
         over = bool(j["time_s"] and runtime and runtime > j["time_s"] * 1.25 + 30)
         self.t_runtime.update(dur(runtime), "estimate %s" % dur(j["time_s"]) if j["time_s"] else "no estimate given",
                               "dialog-warning-symbolic" if over else None)
+        self._show_energy(j.get("energy_j"))
         self.connect("closed", self._on_closed)
         self._request()
         if state in ("running", "waiting"):
@@ -173,11 +176,29 @@ class JobDetailsDialog(Adw.Dialog):
             GLib.source_remove(self._timer)
             self._timer = 0
 
-    def _request(self) -> None:
-        self.window.poller.call(load_samples(self.job["id"]), self._on_samples)
+    def _show_energy(self, joules: Optional[float]) -> None:
+        cfg = self.window.energy_cfg()
+        money = fmt_cost(joules, cfg)
+        if joules is None:
+            self.t_energy.update("—", "not measured")
+        elif money:
+            self.t_energy.update(money, fmt_energy(joules) + (" so far" if self.job["state"] == "running" else ""))
+        else:
+            self.t_energy.update(fmt_energy(joules), "set a price on the Policy page")
 
-    def _on_samples(self, samples: Optional[List[dict]], err: Optional[str]) -> None:
+    def _request(self) -> None:
+        jid, samples = self.job["id"], load_samples(self.job["id"])
+
+        def fetch(q):
+            row = q.db.job(jid)
+            return samples(q), (row["energy_j"] if row is not None else None)
+
+        self.window.poller.call(fetch, self._on_samples)
+
+    def _on_samples(self, res, err: Optional[str]) -> None:
         j = self.job
+        samples, energy_j = res if res else ([], j.get("energy_j"))
+        self._show_energy(energy_j)
         samples = samples or []
         start = j.get("start_ts") or (samples[0]["ts"] if samples else time.time())
         end = j.get("end_ts") or time.time()

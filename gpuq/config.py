@@ -31,6 +31,9 @@ DEFAULTS: Dict[str, Any] = {
     # After a restart, start the jobs that were waiting as soon as you log in. Off: the
     # queue comes back paused and they wait for `gpuq resume` (Start in the app).
     "start_at_login": False,
+    # Electricity: the price of a kWh (0: show energy only) and the currency to show it in.
+    "energy_price": 0.0,
+    "currency": "$",
 }
 
 

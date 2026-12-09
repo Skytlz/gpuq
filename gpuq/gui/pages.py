@@ -16,6 +16,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
 
 from .. import config  # noqa: E402
+from ..energy import fmt_cost, fmt_energy, fmt_energy_cost  # noqa: E402
 from ..units import flag_dur, flag_size  # noqa: E402
 from .charts import Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
 from .timeseries import JobSpan, bucket_means  # noqa: E402
@@ -96,8 +97,9 @@ class MonitorPage(Gtk.Box):
 
         # headline stat tiles
         self.tiles = {k: StatTile(t) for k, t in (("util", "GPU utilization"), ("vram", "VRAM in use"),
-                                                   ("temp", "Temperature"), ("power", "Power draw"))}
-        tiles = _flow(4, 2)
+                                                   ("temp", "Temperature"), ("power", "Power draw"),
+                                                   ("energy", "GPU energy today"))}
+        tiles = _flow(5, 2)
         for t in self.tiles.values():
             _flow_add(tiles, t)
         box.append(tiles)
@@ -363,6 +365,16 @@ class MonitorPage(Gtk.Box):
             ("clocks limited: " + ", ".join(limits)) if limits else "of %d W limit" % round(g["power_limit_w"] or 0),
             "dialog-warning-symbolic" if limits else None)
 
+        en = st.get("energy") or {}
+        if en.get("since"):
+            today, month = en["today"]["gpu_j"], en["month"]["gpu_j"]
+            money_today, money_month = fmt_cost(today, en), fmt_cost(month, en)
+            ctx = ("%s · %s this month" % (money_today, money_month) if money_today
+                   else "%s this month" % fmt_energy(month))
+            self.tiles["energy"].update(fmt_energy(today), ctx)
+        else:
+            self.tiles["energy"].update("—", "measured from now on")
+
         # charts
         self._render_charts()
         self.card_util.set_default_readout("now %s" % ("—" if g["util"] is None else "%d%%" % g["util"]))
@@ -500,7 +512,9 @@ class QueuePage(Gtk.Box):
         row.r_src, row.v_src = detail_row("Submitted")
         row.r_est, row.v_est = detail_row("Estimates")
         row.r_note, row.v_note = detail_row("Note")
-        for r in (row.r_cmd, row.r_cwd, row.r_src, row.r_est, row.r_note):
+        row.r_energy, row.v_energy = detail_row("Energy so far")
+        row.r_energy.set_visible(False)
+        for r in (row.r_cmd, row.r_cwd, row.r_src, row.r_est, row.r_note, row.r_energy):
             row.add_row(r)
         usage = Adw.ActionRow(title="Usage so far", subtitle="VRAM and GPU use over this job's run")
         usage.add_suffix(_flat_button("power-profile-performance-symbolic", "Show usage",
@@ -558,6 +572,9 @@ class QueuePage(Gtk.Box):
             j["priority"]))
         row.r_note.set_visible(bool(j["note"]))
         set_text(row.v_note, j["note"] or "")
+        row.r_energy.set_visible(row.running and j.get("energy_j") is not None)
+        if row.running and j.get("energy_j") is not None:
+            set_text(row.v_energy, fmt_energy_cost(j["energy_j"], self.window.energy_cfg()))
         row.r_log.set_visible(bool(j.get("log_path")))
         if j.get("log_path") and row.r_log.get_subtitle() != j["log_path"]:
             row.r_log.set_subtitle(j["log_path"])
@@ -693,6 +710,10 @@ class LogPage(Gtk.Box):
         self._col("Avg GPU use", lambda r: "—" if r["mean_util"] is None else "%d%%" % round(r["mean_util"]),
                   lambda r: r["mean_util"], numeric=True,
                   tip=lambda r: "declared %d%%" % r["util"])
+        self._col("Energy", lambda r: fmt_energy_cost(r.get("energy_j"), self.window.energy_cfg()),
+                  lambda r: r.get("energy_j"), numeric=True,
+                  tip=lambda r: "GPU energy while it ran, shared with jobs running beside it"
+                  if r.get("energy_j") is not None else "not measured (finished before gpuq measured energy)")
         self.view.sort_by_column(id_col, Gtk.SortType.DESCENDING)
 
         sw = Gtk.ScrolledWindow(vexpand=True)
@@ -797,7 +818,9 @@ class LogPage(Gtk.Box):
         return q in (r["name"] or "").lower() or q in (r["cmd"] or "").lower() or q == str(r["id"])
 
     def update(self, history: List[dict]) -> None:
-        sig = tuple((r["id"], r["state"], r["peak_vram_mb"], r["mean_util"]) for r in history)
+        cfg = self.window.energy_cfg()
+        sig = (cfg.get("energy_price"), cfg.get("currency")) + tuple(
+            (r["id"], r["state"], r["peak_vram_mb"], r["mean_util"], r.get("energy_j")) for r in history)
         if sig != self.signature:
             self.signature = sig
             self.store.splice(0, self.store.get_n_items(), [JobItem(r) for r in history])
@@ -936,6 +959,25 @@ class PolicyPage(Gtk.Box):
         reset.add_suffix(rb)
         g.add(reset)
 
+        power = Adw.PreferencesGroup(
+            title="Electricity",
+            description="For the energy and cost of the GPU and of each job. Measured on the GPU board alone, not "
+                        "the rest of the computer; a job's share is the GPU's energy while it ran, split with jobs "
+                        "running beside it. Costs use the price set here, also for past jobs.")
+        page.add(power)
+        price = Adw.SpinRow.new_with_range(0, 10, 0.01)
+        price.set_title("Price per kWh")
+        price.set_subtitle("0 shows energy only")
+        price.set_digits(3)
+        price.connect("notify::value", self._changed)
+        power.add(price)
+        self.rows["energy_price"] = price
+        cur = Adw.EntryRow(title="Currency symbol")
+        cur.set_show_apply_button(True)
+        cur.connect("apply", self._changed)
+        power.add(cur)
+        self.rows["currency"] = cur
+
         boot = Adw.PreferencesGroup(
             title="Shutdown and restart",
             description="Jobs waiting when the computer shuts down stay in the queue. Jobs that were running are "
@@ -973,8 +1015,10 @@ class PolicyPage(Gtk.Box):
                 row.set_value(float(cfg[key]))
             elif isinstance(row, Adw.SwitchRow):
                 row.set_active(bool(cfg[key]))
-            else:
+            elif isinstance(config.DEFAULTS[key], list):
                 row.set_text(", ".join(cfg[key]))
+            else:
+                row.set_text(str(cfg[key]))
         self._loading = False
 
     def _changed(self, *_):
@@ -992,8 +1036,10 @@ class PolicyPage(Gtk.Box):
                 cfg[key] = float(row.get_value()) if isinstance(config.DEFAULTS[key], float) else int(row.get_value())
             elif isinstance(row, Adw.SwitchRow):
                 cfg[key] = row.get_active()
-            else:
+            elif isinstance(config.DEFAULTS[key], list):
                 cfg[key] = [x.strip() for x in row.get_text().split(",") if x.strip()]
+            else:
+                cfg[key] = row.get_text().strip()
         before = bool(config.load().get("start_at_login"))
         try:
             config.save(cfg)
@@ -1011,11 +1057,12 @@ class PolicyPage(Gtk.Box):
         if now != before or now != autostart_enabled():
             set_autostart(now)
 
+    KEEP_ON_RESTORE = ("energy_price", "currency", "start_at_login")  # not scheduling policy: in other groups
+
     def _restore(self) -> None:
         try:
-            before = bool(config.load().get("start_at_login"))
-            config.save(dict(config.DEFAULTS))
-            self._sync_autostart(before, bool(config.DEFAULTS["start_at_login"]))
+            cfg = config.load()
+            config.save(dict(config.DEFAULTS, **{k: cfg[k] for k in self.KEEP_ON_RESTORE}))
         except OSError as e:
             self.window.toast("Could not save policy: %s" % e)
             return

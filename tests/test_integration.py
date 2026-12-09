@@ -317,7 +317,7 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
         conn.execute("SELECT * FROM job_samples").fetchall()
         conn.execute("SELECT queue_pos FROM jobs").fetchall()
         conn.close()
@@ -491,11 +491,11 @@ class QueueControls(Base):
         r = self.gpuq("status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
         conn.close()
-        self.assertTrue({"queue_pos", "cancel_ts", "log_path", "parked_ts"} <= cols, cols)
+        self.assertTrue({"queue_pos", "cancel_ts", "log_path", "parked_ts", "energy_j"} <= cols, cols)
 
     def test_v4_database_from_the_windows_port_branch_is_migrated(self):
         self._migrate(4, "cancel_ts")
@@ -969,6 +969,125 @@ class Telemetry(Base):
         self.assertAlmostEqual(ts, time.time(), delta=5)
 
 
+class Energy(Base):
+    """GPU energy per day and per job, and what it costs."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = os.path.join(self.tmp, "gpu.json")
+        self.sleepers = []
+
+    def tearDown(self):
+        for p in self.sleepers:
+            p.kill()
+            p.wait()
+        super().tearDown()
+
+    def gpu(self, **kw):
+        with open(self.fake, "w") as f:
+            json.dump(dict({"total_mb": 12288, "used_mb": 1536}, **kw), f)
+
+    def queue(self):
+        from gpuq import client, db
+
+        return client.Queue(db.DB(os.path.join(self.home, "queue.db")))
+
+    def running_job(self, q, name):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.sleepers.append(p)
+        jid = q.submit(name=name, cmd="x", source="run", vram_mb=1024, util=50, time_s=60, exclusive=False,
+                       pid=p.pid)
+        with q.db.tx() as c:
+            c.execute("UPDATE jobs SET state='running', start_ts=? WHERE id=?", (time.time() - 600, jid))
+        return jid, p.pid
+
+    def energy(self, q, jid):
+        return q.db.job(jid)["energy_j"] or 0.0
+
+    def test_counter_energy_goes_to_the_day_and_to_running_jobs_by_their_gpu_use(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=5_000_000)
+            q = self.queue()
+            q.schedule_pass()  # the first reading: nothing to count yet
+            a, pa = self.running_job(q, "a")
+            b, pb = self.running_job(q, "b")
+            procs, util = {str(pa): 1000, str(pb): 1000}, {str(pa): 75, str(pb): 25}
+            self.gpu(energy_mj=5_000_000 + 3_600_000, procs=procs, proc_util=util)  # 3600 J = 1 Wh
+            q.schedule_pass()
+            self.assertAlmostEqual(self.energy(q, a), 2700, delta=1)
+            self.assertAlmostEqual(self.energy(q, b), 900, delta=1)
+            self.gpu(energy_mj=1_000_000, procs=procs, proc_util=util)  # the driver restarted: so did the counter
+            q.schedule_pass()
+            self.assertAlmostEqual(self.energy(q, a), 2700 + 750, delta=1)
+            with q.db.tx() as c:  # both end; the GPU keeps drawing power
+                c.execute("UPDATE jobs SET state='done', end_ts=? WHERE id IN (?, ?)", (time.time(), a, b))
+            self.gpu(energy_mj=1_000_000 + 7_200_000)
+            q.schedule_pass()
+            en = q.energy_summary()
+            q.db.close()
+        for key in ("today", "month", "total"):
+            self.assertAlmostEqual(en[key]["gpu_j"], 3600 + 1000 + 7200, delta=1)
+            self.assertAlmostEqual(en[key]["jobs_j"], 3600 + 1000, delta=1)
+
+    def test_a_reading_older_than_the_last_one_counted_is_ignored(self):
+        from unittest import mock
+
+        from gpuq import client
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=9_000_000)
+            q = self.queue()
+            old = q.probe.snapshot()  # one client reads the GPU...
+            old.energy_mj = 8_000_000
+            q.schedule_pass()  # ...another reads it later and counts first
+            self.gpu(energy_mj=9_000_000 + 360_000)
+            q.schedule_pass()
+            with q.db.tx() as c:  # the first one's older reading then arrives: not a counter reset
+                client._account_energy(c, old, [], {})
+            self.gpu(energy_mj=9_000_000 + 720_000)
+            q.schedule_pass()
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
+            q.db.close()
+
+    def test_without_a_counter_power_is_integrated_over_short_gaps_only(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(power_w=200)
+            q = self.queue()
+            q.schedule_pass()
+            t0 = time.time()
+            time.sleep(0.5)
+            q.schedule_pass()
+            got = q.energy_summary()["today"]["gpu_j"]
+            self.assertGreater(got, 200 * 0.4)
+            self.assertLess(got, 200 * (time.time() - t0 + 0.2))
+            with q.db.tx() as c:  # nothing measured for two minutes: that span is unknown, not guessed
+                c.execute("UPDATE queue_state SET value=? WHERE key='energy_ts'", (repr(time.time() - 120),))
+            q.schedule_pass()
+            self.assertAlmostEqual(q.energy_summary()["today"]["gpu_j"], got, delta=0.01)
+            q.db.close()
+
+    def test_cli_shows_energy_and_cost(self):
+        self.env["GPUQ_FAKE_GPU"] = json.dumps({"total_mb": 12288, "used_mb": 1536, "power_w": 200})
+        run = lambda *a: subprocess.run(GPUQ + list(a), env=self.env, capture_output=True, text=True, timeout=60)  # noqa: E731
+        r = run("config", "energy_price=0.25", "currency=€")
+        self.assertIn('"€"', r.stdout)
+        r = run("run", "--name", "short", "--vram", "1G", "--util", "10", "--time", "10s", "--",
+                sys.executable, "-c", "import time; time.sleep(1.5)")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        job = json.loads(run("history", "--json").stdout)[0]
+        self.assertGreater(job["energy_j"], 100)  # about 200 W for 1.5 s
+        self.assertLess(job["energy_j"], 200 * 10)
+        self.assertIn("Wh", run("history").stdout)
+        self.assertIn("energy (GPU board): today", run("status").stdout)
+        out = run("energy").stdout
+        self.assertIn("COST", out)
+        self.assertIn("€", out)
+
+
 class ChartHelpers(unittest.TestCase):
     """The Monitor page's pure helpers (no GTK needed)."""
 
@@ -989,6 +1108,28 @@ class ChartHelpers(unittest.TestCase):
         self.assertEqual(assign_lanes(spans, 1, 4), [0, 1, 0, 1, 2])
         self.assertEqual(assign_lanes(spans, 1, 2), [0, 1, 0, 1, 0])  # past the last lane: shares one
         self.assertEqual(assign_lanes([(0, 10), (10.5, 20)], 1, 4), [0, 1])  # too close to share a lane
+
+    def test_energy_and_money_formats(self):
+        from gpuq import energy as e
+
+        self.assertEqual(e.fmt_energy(3600 * 4.2), "4.2 Wh")
+        self.assertEqual(e.fmt_energy(3600 * 420), "420 Wh")
+        self.assertEqual(e.fmt_energy(3.6e6 * 1.236), "1.24 kWh")
+        self.assertEqual(e.fmt_energy(3.6e6 * 18.64), "18.6 kWh")
+        self.assertEqual(e.fmt_money(3.6, "$"), "$3.60")
+        self.assertEqual(e.fmt_money(12.4, "kr"), "12.40 kr")
+        self.assertEqual(e.fmt_money(0.004, "€"), "< €0.01")
+        self.assertEqual(e.fmt_energy_cost(3.6e6, {"energy_price": 0.15, "currency": "$"}), "1.00 kWh · $0.15")
+        self.assertEqual(e.fmt_energy_cost(3.6e6, {"energy_price": 0, "currency": "$"}), "1.00 kWh")
+
+    def test_spans_split_at_local_midnight(self):
+        from gpuq.energy import split_days
+
+        midnight = time.mktime((2026, 12, 9, 0, 0, 0, 0, 0, -1))
+        self.assertEqual(split_days(midnight - 900, midnight + 300), [("2026-12-08", 0.75), ("2026-12-09", 0.25)])
+        self.assertEqual(split_days(midnight + 10, midnight + 20), [("2026-12-09", 1.0)])
+        new_year = time.mktime((2027, 1, 1, 0, 0, 0, 0, 0, -1))  # the day after the 31st rolls the month and year
+        self.assertEqual(split_days(new_year - 1800, new_year + 1800), [("2026-12-31", 0.5), ("2027-01-01", 0.5)])
 
     def test_when_text(self):
         from gpuq.gui.timeseries import when_text

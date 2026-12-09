@@ -85,7 +85,7 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 <td valign="top"><img src="docs/screenshots/programs-dark.png" alt="Programs on the GPU, split into queued jobs and programs outside the queue"><br>
 <b>Programs on the GPU</b>: queued jobs, and everything outside the queue (desktop, browser, other CUDA users).</td>
 <td valign="top"><img src="docs/screenshots/log-dark.png" alt="Job log table"><br>
-<b>Job Log</b>: every job's result, wait, runtime, peak VRAM and average GPU use, with exceeded estimates flagged.</td>
+<b>Job Log</b>: every job's result, wait, runtime, peak VRAM, average GPU use and energy (and its cost), with exceeded estimates flagged.</td>
 </tr>
 </table>
 
@@ -200,6 +200,24 @@ recorded even when nothing else is polling. When a job ends, its peak VRAM and
 mean utilization are kept on the job (shown by `gpuq history` and the Job Log);
 samples are kept for 30 days.
 
+### Energy and electricity cost
+
+Each scheduling pass also counts the GPU's energy since the previous one, from the
+GPU's own energy counter (NVML, Volta and newer; it keeps counting while gpuq is
+not running, so a gap is still counted) or, without one, from its power reading
+over gaps of up to 30 s. It is added to the day's total and split among the
+running jobs by their own SM utilization (equally when that is unknown), so each
+job keeps the energy the GPU used while it ran. These figures are the GPU board
+alone, not the rest of the computer.
+
+Set your electricity price to see costs: `gpuq config energy_price=0.15
+currency=$` (any symbol or code: `€`, `£`, `kr`, ...), or **Electricity** on the
+app's Policy page. Costs are always worked out at the price set now, also for
+past jobs. The Monitor shows the energy and cost of today and this month, the Job
+Log and job details show each job's, `gpuq status` shows today, this month and the
+total, `gpuq history` has an ENERGY column, and `gpuq energy [--days N]` lists
+each day with the part jobs used.
+
 ## Commands
 
 ```
@@ -214,8 +232,9 @@ gpuq start ID...                      start waiting jobs now, ahead of the queue
 gpuq pause                            running jobs finish; waiting jobs keep their place, none starts
 gpuq resume                           start the queue again (and restart jobs a shutdown left waiting)
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
+gpuq energy [--days N] [--json]       GPU energy and its cost per day (energy_price, currency)
 gpuq cancel ID...                     cancel waiting / SIGTERM running
-gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, ...
+gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, energy_price, ...
 gpuq gui [--page monitor|queue|log|profiles|policy]
 gpuq install / uninstall / doctor
 ```

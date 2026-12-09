@@ -20,6 +20,7 @@ from typing import Callable, List, Optional, Set
 
 from . import config, procs
 from .client import SAMPLE_EVERY_S, Queue, QueueError, drop_spec, load_spec, log, save_spec
+from .energy import fmt_energy_cost
 from .nvml import Probe
 from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
 
@@ -562,6 +563,8 @@ def _run_admitted(q: Queue, jid: int, cmd: List[str], env: dict, est: Estimate, 
             msg += " (est %s)" % fmt_mb(est.vram_mb)
     if row is not None and row["mean_util"] is not None:
         msg += ", mean GPU use %.0f%%" % row["mean_util"]
+    if row is not None and row["energy_j"]:
+        msg += ", GPU energy %s" % fmt_energy_cost(row["energy_j"], q.cfg, " ")
     log(msg)
     if est.vram_mb and not est.exclusive and peak > est.vram_mb * 1.1 + 128:
         log("WARNING: job exceeded its VRAM estimate; re-profile and raise --vram next time.")

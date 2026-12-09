@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     log_path      TEXT,             -- where `--log` sent the job's output
     cancel_ts     REAL,             -- cancel requested for a running job (Windows: its gpuq run stops it)
     queue_pos     REAL,             -- order among waiting jobs, lower first (`gpuq move`)
-    parked_ts     REAL              -- a waiting job whose gpuq process ended: restarts with the queue
+    parked_ts     REAL,             -- a waiting job whose gpuq process ended: restarts with the queue
+    energy_j      REAL              -- GPU energy while it ran (shared with jobs running beside it), joules
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 
@@ -77,6 +78,13 @@ CREATE TABLE IF NOT EXISTS gpu_samples (
 );
 CREATE INDEX IF NOT EXISTS gpu_samples_ts ON gpu_samples(ts);
 
+-- GPU energy per local day (YYYY-MM-DD), all of it and the part that went to jobs, in joules.
+CREATE TABLE IF NOT EXISTS energy_days (
+    day     TEXT PRIMARY KEY,
+    gpu_j   REAL NOT NULL DEFAULT 0,
+    jobs_j  REAL NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS profiles (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id          INTEGER,
@@ -106,9 +114,10 @@ CREATE TABLE IF NOT EXISTS profiles (
 # Columns added after the first release, by name. Versions 4 (jobs.cancel_ts, Windows
 # port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
 # database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
-# 8: gpu_samples.
-SCHEMA_VERSION = 8
-ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"))
+# 8: gpu_samples. 9: energy_days, jobs.energy_j.
+SCHEMA_VERSION = 9
+ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"),
+                 ("energy_j", "REAL"))
 
 
 def _lock(f) -> None:

@@ -46,6 +46,7 @@ class GpuSnapshot:
     temp_c: Optional[int] = None
     power_w: Optional[float] = None
     power_limit_w: Optional[float] = None
+    energy_mj: Optional[int] = None     # the GPU's energy counter (mJ since the driver loaded; Volta and newer)
     throttle: List[str] = field(default_factory=list)
     procs: Dict[int, int] = field(default_factory=dict)      # pid -> used MiB
     proc_kind: Dict[int, str] = field(default_factory=dict)  # pid -> compute | graphics | compute+graphics
@@ -232,6 +233,10 @@ class _Nvml:
             snap.power_w = p.value / 1000.0
         if lib.nvmlDeviceGetEnforcedPowerLimit(h, ctypes.byref(p)) == 0:
             snap.power_limit_w = p.value / 1000.0
+        energy = ctypes.c_ulonglong()
+        fn = getattr(lib, "nvmlDeviceGetTotalEnergyConsumption", None)
+        if fn is not None and fn(h, ctypes.byref(energy)) == 0:
+            snap.energy_mj = int(energy.value)
         reasons = ctypes.c_ulonglong()
         fn = getattr(lib, "nvmlDeviceGetCurrentClocksEventReasons", None) or getattr(
             lib, "nvmlDeviceGetCurrentClocksThrottleReasons", None

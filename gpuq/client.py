@@ -12,6 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from . import config, procs
 from .db import DB
+from .energy import day_of, split_days
 from .nvml import GpuSnapshot, get_probe
 from .scheduler import JobView, Policy, plan, simulate
 from .units import fmt_mb
@@ -171,6 +172,61 @@ GPU_SAMPLE_EVERY_S = 5.0          # the whole GPU (gpu_samples), for the app's l
 GPU_SAMPLE_KEEP_S = 25 * 3600     # a full 24 h window, and some
 
 
+ENERGY_GAP_S = 30.0  # without an energy counter, power is integrated over gaps up to this long only
+
+
+def _account_energy(c: sqlite3.Connection, snap: GpuSnapshot, running: List[sqlite3.Row],
+                    weights: Dict[int, float]) -> None:
+    """Add the GPU energy used since the previous pass (by any client) to the day's total
+    and to the running jobs.
+
+    The energy counter keeps counting while no gpuq process is around, so its difference
+    covers any gap; it restarts with the driver (a reboot), and then counts from there.
+    Without a counter, the power reading is integrated over short gaps only. Jobs running
+    together split the energy by ``weights`` (their SM %), equally when there are none;
+    each gets only the part of the span since it started.
+    """
+    now = snap.ts
+    last_ts = _qs_get(c, "energy_ts")
+    last_ts = float(last_ts) if last_ts else None
+    if last_ts is not None and now <= last_ts:
+        return  # read before another client's newer reading was counted (the GPU is read outside the lock)
+    last_e = _qs_get(c, "energy_mj")
+    joules = 0.0
+    if snap.energy_mj is not None:
+        if last_e is not None and last_ts is not None:
+            diff = snap.energy_mj - int(last_e)
+            joules = (diff if diff >= 0 else snap.energy_mj) / 1000.0
+        _qs_set(c, "energy_mj", str(snap.energy_mj))
+    elif snap.power_w is not None:
+        if last_ts is not None and 0 < now - last_ts <= ENERGY_GAP_S:
+            joules = snap.power_w * (now - last_ts)
+        _qs_set(c, "energy_mj", None)
+    else:
+        return
+    _qs_set(c, "energy_ts", repr(now))
+    if joules <= 0 or last_ts is None or now <= last_ts:
+        return
+    span = now - last_ts
+    to_jobs = 0.0
+    if running:
+        w = {r["id"]: max(0.0, float(weights.get(r["id"]) or 0)) for r in running}
+        total = sum(w.values())
+        for r in running:
+            share = w[r["id"]] / total if total > 0 else 1.0 / len(running)
+            ran = (now - max(last_ts, r["start_ts"] or last_ts)) / span
+            part = joules * share * max(0.0, min(1.0, ran))
+            if part > 0:
+                c.execute("UPDATE jobs SET energy_j = COALESCE(energy_j, 0) + ? WHERE id=?", (part, r["id"]))
+                to_jobs += part
+    for day, frac in split_days(last_ts, now):
+        c.execute(
+            """INSERT INTO energy_days (day, gpu_j, jobs_j) VALUES (?, ?, ?)
+               ON CONFLICT(day) DO UPDATE SET gpu_j = gpu_j + excluded.gpu_j, jobs_j = jobs_j + excluded.jobs_j""",
+            (day, joules * frac, to_jobs * frac),
+        )
+
+
 def _record_gpu(c: sqlite3.Connection, snap: GpuSnapshot, queued_mb: int) -> None:
     """At most one GPU-wide sample every GPU_SAMPLE_EVERY_S, whichever client records it."""
     gap = GPU_SAMPLE_EVERY_S - 0.25
@@ -326,6 +382,7 @@ class Queue:
                     )
             if snap.source != "none":
                 _record_gpu(c, snap, sum(usage[r["id"]] for r in running))
+                _account_energy(c, snap, running, sm if snap.proc_util else {})
             if not waiting or _qs_get(c, "paused") == "1":
                 return snap, []
             now = time.time()
@@ -397,6 +454,13 @@ class Queue:
         """Record a job's end. ``interrupted``: its gpuq process was told to stop (shutdown,
         logout, a closed terminal), not by `gpuq cancel`."""
         drop_spec(job_id)
+        try:  # the energy since the last pass still belongs to the job
+            snap = self.probe.snapshot()
+            if snap.source != "none":
+                with self.db.tx() as c:
+                    _account_energy(c, snap, c.execute("SELECT * FROM jobs WHERE state='running'").fetchall(), {})
+        except sqlite3.OperationalError:
+            pass
         state = "done" if exit_code in (0, None) else ("interrupted" if interrupted else "failed")
         with self.db.tx() as c:
             row = c.execute("SELECT state, cancel_ts FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -538,6 +602,28 @@ class Queue:
             warnings.append("it is a profiling run: the jobs running next to it skew its measurements")
         return msg, warnings
 
+    def energy_summary(self) -> dict:
+        """GPU energy today, this month and since gpuq started measuring (joules, all of it
+        and the part jobs used), with the price settings."""
+        now = time.time()
+        today, month = day_of(now), day_of(now)[:7]
+        out = {k: {"gpu_j": 0.0, "jobs_j": 0.0} for k in ("today", "month", "total")}
+        first = None
+        for day, gpu_j, jobs_j in self.db.conn.execute("SELECT day, gpu_j, jobs_j FROM energy_days"):
+            first = day if first is None or day < first else first
+            for key, hit in (("today", day == today), ("month", day.startswith(month)), ("total", True)):
+                if hit:
+                    out[key]["gpu_j"] += gpu_j
+                    out[key]["jobs_j"] += jobs_j
+        out.update(since=first, energy_price=float(self.cfg.get("energy_price") or 0),
+                   currency=self.cfg.get("currency", "$"))
+        return out
+
+    def energy_days(self, days: int) -> List[sqlite3.Row]:
+        """The last ``days`` days with energy recorded, newest first."""
+        return self.db.conn.execute(
+            "SELECT day, gpu_j, jobs_j FROM energy_days ORDER BY day DESC LIMIT ?", (days,)).fetchall()
+
     def gpu_history(self, since: float) -> List[tuple]:
         """GPU-wide samples newer than ``since``, oldest first:
         (ts, util, used_mb, queued_mb, temp_c, power_w)."""
@@ -654,6 +740,7 @@ class Queue:
             },
             "processes": processes,
             "queue": qstate,
+            "energy": self.energy_summary(),
             "policy": dict(self.policy.__dict__),
             "running": [dict(r) for r in running],
             "waiting": [dict(w, est_start=eta.get(w["id"]), position=i + 1) for i, w in enumerate(waiting)],

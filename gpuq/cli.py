@@ -13,6 +13,7 @@ from typing import List, Optional, Tuple
 
 from . import __version__, config
 from .client import Queue, QueueError
+from .energy import fmt_cost, fmt_energy, fmt_energy_cost
 from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
 
 # realpath: with pyhook on PYTHONPATH this module is imported via the pyhook/gpuq symlink.
@@ -99,6 +100,16 @@ def _render_status(st: dict) -> str:
     L.append("policy: headroom %s, util cap %d%%, max %d jobs, no new co-runners >= %s°C, backfill %s"
              % (fmt_mb(pol["headroom_mb"]), pol["util_cap"], pol["max_running"], pol["max_temp_c"],
                 "on" if pol["backfill"] else "off"))
+    en = st.get("energy") or {}
+    if en.get("since"):
+        def part(label: str, key: str) -> str:
+            j = en[key]["gpu_j"]
+            money = fmt_cost(j, en)
+            return "%s %s%s" % (label, fmt_energy(j), " (%s)" % money if money else "")
+
+        L.append("energy (GPU board): %s · %s · %s" % (
+            part("today", "today"), part("this month", "month"),
+            part("since " + time.strftime("%b %d", time.strptime(en["since"], "%Y-%m-%d")), "total")))
     qs = st.get("queue") or {}
     if qs.get("paused"):
         why = ("after the computer restarted" if qs.get("reason") == "restart"
@@ -163,15 +174,47 @@ def cmd_history(a, _cmd) -> int:
     if a.json:
         print(json.dumps([dict(r) for r in rows], indent=2))
         return 0
-    print("%-5s %-9s %-22s %-14s %-17s %-8s %-6s %s" % ("ID", "STATE", "NAME", "VRAM est/peak", "TIME real/est", "WAITED", "EXIT", "SRC"))
+    cfg = q.cfg
+    print("%-5s %-9s %-22s %-14s %-17s %-8s %-6s %-17s %s" % (
+        "ID", "STATE", "NAME", "VRAM est/peak", "TIME real/est", "WAITED", "EXIT", "ENERGY", "SRC"))
     for r in rows:
         real = (r["end_ts"] - r["start_ts"]) if r["end_ts"] and r["start_ts"] else None
         waited = ((r["start_ts"] or r["end_ts"] or r["submit_ts"]) - r["submit_ts"])
         vram = "EXCL" if r["exclusive"] else fmt_mb(r["vram_mb"])
-        print("%-5d %-9s %-22.22s %-14s %-17s %-8s %-6s %s" % (
+        print("%-5d %-9s %-22.22s %-14s %-17s %-8s %-6s %-17s %s" % (
             r["id"], r["state"], r["name"] or "", "%s/%s" % (vram, fmt_mb(r["peak_vram_mb"] or r["torch_peak_mb"] or None)),
             "%s/%s" % (fmt_dur(real), fmt_dur(r["time_s"])), fmt_dur(waited),
-            "-" if r["exit_code"] is None else r["exit_code"], r["source"] + ("*" if r["claude"] else "")))
+            "-" if r["exit_code"] is None else r["exit_code"],
+            "-" if r["energy_j"] is None else fmt_energy_cost(r["energy_j"], cfg, " "),
+            r["source"] + ("*" if r["claude"] else "")))
+    return 0
+
+
+def cmd_energy(a, _cmd) -> int:
+    q = Queue()
+    q.schedule_pass()  # count the energy up to now
+    st = q.energy_summary()
+    rows = q.energy_days(a.days)
+    if a.json:
+        print(json.dumps({"summary": st, "days": [dict(r) for r in rows]}, indent=2))
+        return 0
+    if not rows:
+        print("No GPU energy recorded yet: gpuq measures it while the app is open or jobs are queued.")
+        return 0
+    priced = st["energy_price"] > 0
+    print("GPU board energy per day (the rest of the computer not included)%s" % (
+        ", at %s per kWh" % fmt_cost(3.6e6, st) if priced else ""))
+    print("%-12s %-12s %-12s %-12s %s" % ("DAY", "GPU", "JOBS", "OTHER", "COST" if priced else ""))
+    for r in rows:
+        print("%-12s %-12s %-12s %-12s %s" % (r["day"], fmt_energy(r["gpu_j"]), fmt_energy(r["jobs_j"]),
+                                               fmt_energy(max(0.0, r["gpu_j"] - r["jobs_j"])),
+                                               fmt_cost(r["gpu_j"], st) if priced else ""))
+    t = st["total"]
+    print("%-12s %-12s %-12s %-12s %s" % ("since " + st["since"][5:], fmt_energy(t["gpu_j"]), fmt_energy(t["jobs_j"]),
+                                           fmt_energy(max(0.0, t["gpu_j"] - t["jobs_j"])),
+                                           fmt_cost(t["gpu_j"], st) if priced else ""))
+    if not priced:
+        print("\nSet your electricity price to see costs: gpuq config energy_price=0.15 currency=$")
     return 0
 
 
@@ -266,7 +309,8 @@ def cmd_config(a, _cmd) -> int:
         if cfg.get("start_at_login") != before:
             print(set_autostart(bool(cfg["start_at_login"])))
     for k in config.DEFAULTS:
-        print("%-16s %s%s" % (k, json.dumps(cfg[k]), "" if cfg[k] == config.DEFAULTS[k] else "   (default %s)" % json.dumps(config.DEFAULTS[k])))
+        print("%-16s %s%s" % (k, json.dumps(cfg[k], ensure_ascii=False), "" if cfg[k] == config.DEFAULTS[k]
+                               else "   (default %s)" % json.dumps(config.DEFAULTS[k], ensure_ascii=False)))
     print("\nfile: %s" % config.config_path())
     return 0
 
@@ -720,6 +764,14 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("-n", type=int, default=20)
     h.add_argument("--json", action="store_true")
     h.set_defaults(fn=cmd_history)
+
+    en = sub.add_parser("energy", help="GPU energy and its cost, per day",
+                        description="GPU energy per day, all of it and the part jobs used, with its cost at "
+                                    "energy_price (gpuq config energy_price=0.15 currency=$). It covers the GPU "
+                                    "board alone, measured while the app is open or jobs are queued.")
+    en.add_argument("--days", type=int, default=14)
+    en.add_argument("--json", action="store_true")
+    en.set_defaults(fn=cmd_energy)
 
     pf = sub.add_parser("profiles", help="stored profiles and their recommendations")
     pf.add_argument("-n", type=int, default=20)
