@@ -1378,6 +1378,17 @@ class GuiHelpers(unittest.TestCase):
         chart.set_bars([])
         chart._draw(chart, cairo.Context(surf), 300, 170)  # the empty state
 
+    def test_a_crosshair_readout_does_not_resize_its_card(self):
+        # The Monitor page flows its cards by their natural width: a card that widened
+        # with a long readout went to one column, out from under the pointer, and back.
+        from gi.repository import Gtk
+
+        card = self.widgets.ChartCard("VRAM", self.charts.TimeChart("test", str))
+        card.set_default_readout("now 3.4 GB of 12.0 GB")
+        idle = card.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
+        card._on_cursor("2.5 GB queued jobs · 0.9 GB not queued · 2 min ago · running a-long-job-name")
+        self.assertEqual(card.measure(Gtk.Orientation.HORIZONTAL, -1)[1], idle)
+
     def test_formatters(self):
         w = self.widgets
         self.assertEqual(w.gb(2048), "2.0 GB")

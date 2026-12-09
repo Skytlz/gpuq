@@ -373,6 +373,8 @@ class TimeChart(_Chart):
         return True
 
     def _set_cursor(self, idx: Optional[int]) -> None:
+        if idx == self.cursor:
+            return  # the pointer moved within one sample: nothing to redraw
         self.cursor = idx
         self.queue_draw()
         self._report()

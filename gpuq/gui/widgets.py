@@ -159,6 +159,11 @@ class ChartCard(Gtk.Box):
         self.title = label(title, ["heading"])
         head.append(self.title)
         self.readout = label("", ["caption", "numeric", "dim-label"], xalign=1.0, ellipsize=True)
+        # Ask for no width, whatever the text, and fill what the card gets. The text
+        # changes as the pointer moves: if it asked for its width, a long crosshair
+        # readout could flow the chart grid to one column, which moves the chart from
+        # under the pointer, which shortens the readout, which flows it back, and so on.
+        self.readout.set_max_width_chars(1)
         self.readout.set_hexpand(True)
         head.append(self.readout)
         self.append(head)
