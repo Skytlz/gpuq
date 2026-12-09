@@ -89,6 +89,15 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 </tr>
 </table>
 
+The Monitor page charts GPU use, VRAM, temperature and power over the last 1, 5
+or 15 minutes from the app's own samples (about one a second), or over the last
+1, 6 or 24 hours from the samples gpuq keeps: every gpuq process that runs a
+scheduling pass (the app, and any job waiting or running) records the GPU every
+5 s, and the last 25 hours are kept. While neither the app nor any job is around,
+nothing is recorded, and the charts show a gap. **Show jobs** marks each job's run
+in a strip above the charts, with lines where it started and stopped; hovering a
+job names it, and the crosshair lists the jobs running at that moment.
+
 You can also queue a command from the app (profile it first, or run it with
 estimates or a stored profile, optionally starting it right away), stop jobs,
 edit the shared policy, and get a notification when a job finishes. Each waiting

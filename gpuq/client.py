@@ -167,6 +167,21 @@ def _attribute(snap: GpuSnapshot, running: List[sqlite3.Row]) -> Tuple[Dict[int,
 
 SAMPLE_EVERY_S = 2.0
 SAMPLE_RETENTION_DAYS = 30
+GPU_SAMPLE_EVERY_S = 5.0          # the whole GPU (gpu_samples), for the app's long chart ranges
+GPU_SAMPLE_KEEP_S = 25 * 3600     # a full 24 h window, and some
+
+
+def _record_gpu(c: sqlite3.Connection, snap: GpuSnapshot, queued_mb: int) -> None:
+    """At most one GPU-wide sample every GPU_SAMPLE_EVERY_S, whichever client records it."""
+    gap = GPU_SAMPLE_EVERY_S - 0.25
+    cur = c.execute(
+        """INSERT INTO gpu_samples (ts, util, used_mb, queued_mb, temp_c, power_w)
+           SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS
+             (SELECT 1 FROM gpu_samples WHERE ts > ? AND ts < ?)""",
+        (snap.ts, snap.util, snap.used_mb, queued_mb, snap.temp_c, snap.power_w, snap.ts - gap, snap.ts + gap),
+    )
+    if cur.rowcount:
+        c.execute("DELETE FROM gpu_samples WHERE ts < ?", (snap.ts - GPU_SAMPLE_KEEP_S,))
 
 
 def _summarize(c: sqlite3.Connection, job_id: int) -> None:
@@ -309,6 +324,8 @@ class Queue:
                              (SELECT 1 FROM job_samples WHERE job_id=? AND ts > ?)""",
                         (r["id"], snap.ts, mb, sm_util, snap.util, r["id"], snap.ts - SAMPLE_EVERY_S + 0.25),
                     )
+            if snap.source != "none":
+                _record_gpu(c, snap, sum(usage[r["id"]] for r in running))
             if not waiting or _qs_get(c, "paused") == "1":
                 return snap, []
             now = time.time()
@@ -520,6 +537,13 @@ class Queue:
         if row["source"] == "profile" and running:
             warnings.append("it is a profiling run: the jobs running next to it skew its measurements")
         return msg, warnings
+
+    def gpu_history(self, since: float) -> List[tuple]:
+        """GPU-wide samples newer than ``since``, oldest first:
+        (ts, util, used_mb, queued_mb, temp_c, power_w)."""
+        return [tuple(r) for r in self.db.conn.execute(
+            "SELECT ts, util, used_mb, queued_mb, temp_c, power_w FROM gpu_samples WHERE ts > ? ORDER BY ts",
+            (since,))]
 
     # ------------------------------------------------------- the whole queue
     def queue_state(self) -> dict:

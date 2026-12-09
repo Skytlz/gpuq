@@ -317,7 +317,7 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
         conn.execute("SELECT * FROM job_samples").fetchall()
         conn.execute("SELECT queue_pos FROM jobs").fetchall()
         conn.close()
@@ -491,7 +491,7 @@ class QueueControls(Base):
         r = self.gpuq("status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
         conn.close()
@@ -945,6 +945,60 @@ class WindowsStop(Base):
         p.communicate()
         time.sleep(1.0)
         self.assertFalse(process_alive(grandchild))
+
+
+class Telemetry(Base):
+    """GPU-wide samples for the app's long chart ranges."""
+
+    def test_passes_record_at_most_one_sample_per_interval_and_drop_old_ones(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU=self.env["GPUQ_FAKE_GPU"]):
+            from gpuq import client, db
+
+            q = client.Queue(db.DB(os.path.join(self.home, "queue.db")))
+            with q.db.tx() as c:  # one sample from 26 h ago, older than what is kept
+                c.execute("INSERT INTO gpu_samples (ts, util) VALUES (?, 1)", (time.time() - 26 * 3600,))
+            for _ in range(3):
+                q.schedule_pass()
+            rows = q.gpu_history(0)
+            q.db.close()
+        self.assertEqual(len(rows), 1, rows)  # three passes within 5 s: one sample; the old one dropped
+        ts, _util, used, queued, _temp, _power = rows[0]
+        self.assertEqual((used, queued), (1536, 0))
+        self.assertAlmostEqual(ts, time.time(), delta=5)
+
+
+class ChartHelpers(unittest.TestCase):
+    """The Monitor page's pure helpers (no GTK needed)."""
+
+    def test_buckets_sit_on_multiples_of_their_width_and_leave_gaps(self):
+        from gpuq.gui.timeseries import bucket_means
+
+        rows = [(100, 10, None), (110, 20, 4), (125, 30, 6), (300, 40, None), (305, 50, 1)]
+        out = bucket_means(rows, 60)
+        # 60-120 -> middle 90 (mean of 10 and 20); 120-180 -> 150; 300-360 is the newest: it
+        # ends at its latest sample (305). Nothing from 180 to 300: no point there.
+        self.assertEqual(out, [(90, 15.0, 4.0), (150, 30.0, 6.0), (305, 45.0, 1.0)])
+        self.assertEqual(bucket_means([], 60), [])
+
+    def test_overlapping_jobs_get_separate_lanes(self):
+        from gpuq.gui.timeseries import assign_lanes
+
+        spans = [(0, 10), (5, 15), (12, 20), (16, 30), (6, 7)]
+        self.assertEqual(assign_lanes(spans, 1, 4), [0, 1, 0, 1, 2])
+        self.assertEqual(assign_lanes(spans, 1, 2), [0, 1, 0, 1, 0])  # past the last lane: shares one
+        self.assertEqual(assign_lanes([(0, 10), (10.5, 20)], 1, 4), [0, 1])  # too close to share a lane
+
+    def test_when_text(self):
+        from gpuq.gui.timeseries import when_text
+
+        now = time.mktime((2026, 12, 8, 15, 30, 0, 0, 0, -1))
+        self.assertEqual(when_text(now - 1, now), "now")
+        self.assertEqual(when_text(now - 45, now), "45 s ago")
+        self.assertEqual(when_text(now - 600, now), "10 min ago")
+        self.assertEqual(when_text(now - 3 * 3600, now), "at 12:30")
+        self.assertEqual(when_text(now - 20 * 3600, now), "yesterday 19:30")
 
 
 class GuiHelpers(unittest.TestCase):

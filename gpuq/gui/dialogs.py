@@ -23,7 +23,8 @@ from .widgets import SOURCE, ChartCard, StatTile, clock, detail_row, dur, gb, la
 
 # ------------------------------------------------------------- app prefs
 
-PREFS_DEFAULTS = {"refresh_s": 1.0, "notify": True}
+PREFS_DEFAULTS = {"refresh_s": 1.0, "notify": True,
+                  "chart_range": 300, "chart_jobs": True}  # the Monitor page's range and job overlay
 
 
 def prefs_path() -> str:

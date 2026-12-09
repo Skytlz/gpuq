@@ -20,6 +20,8 @@ gi.require_version("Adw", "1")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Adw, Gdk, Gtk, Pango, PangoCairo  # noqa: E402
 
+from .timeseries import JobSpan, assign_lanes, when_text  # noqa: E402
+
 RGBA = Tuple[float, float, float, float]
 
 PALETTE = {
@@ -163,9 +165,16 @@ class TimeChart(_Chart):
 
     ``stacked`` draws the series as stacked areas (they must share timestamps).
     The time range is either a live window ending now, or an explicit range.
+
+    With ``set_jobs``, a strip above the plot shows when each job ran, one bar per job
+    (overlapping jobs in separate lanes), with hairlines where each started and stopped.
+    Jobs are drawn in the text color: there are more of them than any palette has hues,
+    and the series colors are taken. A job's name comes with the tooltip of its bar, and
+    the crosshair readout lists the jobs running at that moment.
     """
 
     PAD_T, PAD_R, AXIS_H = 8, 10, 18
+    LANE, BAR, MAX_LANES = 8, 4, 4  # job strip: lane pitch, bar thickness (px), most lanes
 
     def __init__(self, accessible_label: str, fmt_tick: Callable[[float], str], *, stacked: bool = False,
                  y_range: Optional[Tuple[float, float]] = None, min_span: float = 1.0, height: int = 150,
@@ -181,12 +190,19 @@ class TimeChart(_Chart):
         self.cursor: Optional[int] = None
         self.on_cursor: Optional[Callable[[Optional[str]], None]] = None
         self._plot = (0.0, 0.0, 1.0, 1.0)
+        self.base_height = height
+        self.jobs: List[JobSpan] = []
+        self.lanes: List[int] = []
+        self.n_lanes = 0
+        self.hover_job: Optional[int] = None  # index into self.jobs
+        self.set_has_tooltip(True)
+        self.connect("query-tooltip", self._on_tooltip)
         self.set_content_height(height)
         self.set_hexpand(True)
         self.set_focusable(True)
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self._on_motion)
-        motion.connect("leave", lambda *_: self._set_cursor(None))
+        motion.connect("leave", lambda *_: (self._set_hover(None), self._set_cursor(None)))
         self.add_controller(motion)
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._on_key)
@@ -201,12 +217,44 @@ class TimeChart(_Chart):
         self.series, self.t_range = series, t_range
         if self.cursor is not None and self.cursor >= self._n():
             self.cursor = None
+        if self.jobs or self.n_lanes:
+            self._layout_jobs()  # a live window moves: jobs leave it
         self.queue_draw()
         self._report()
 
     def set_window(self, seconds: float) -> None:
         self.window_s = seconds
+        self._layout_jobs()
         self.queue_draw()
+
+    def set_jobs(self, jobs: List[JobSpan]) -> None:
+        """Jobs to mark on the chart (empty: no job strip)."""
+        if jobs == self.jobs:
+            return
+        self.jobs = list(jobs)
+        self.hover_job = None
+        self._layout_jobs()
+        self.queue_draw()
+        self._report()
+
+    def _layout_jobs(self) -> None:
+        """Pack the visible jobs into lanes; the strip grows the chart by its height."""
+        t0, t1 = self._times()
+        now = time.time()
+        gap = (t1 - t0) / 200  # about 3 px at the usual widths: bars in a lane never touch
+        self.lanes = assign_lanes([(j.start, j.until(now)) for j in self.jobs], gap, self.MAX_LANES)
+        shown = [ln for j, ln in zip(self.jobs, self.lanes) if j.start < t1 and j.until(now) > t0]
+        n = (max(shown) + 1) if shown else 0
+        if n != self.n_lanes:
+            self.n_lanes = n
+            self.set_content_height(self.base_height + self._strip_h())
+
+    def _strip_h(self) -> int:
+        return self.n_lanes * self.LANE + 4 if self.n_lanes else 0
+
+    def jobs_at(self, ts: float) -> List[JobSpan]:
+        now = time.time()
+        return [j for j in self.jobs if j.start <= ts <= j.until(now)]
 
     def _n(self) -> int:
         return len(self.series[0].points) if self.series else 0
@@ -266,7 +314,44 @@ class TimeChart(_Chart):
         return px + pw * (ts - t0) / max(1e-9, t1 - t0)
 
     # --------------------------------------------------------- interaction
-    def _on_motion(self, _ctrl, x, _y):
+    def _job_hit(self, x: float, y: float) -> Optional[int]:
+        """The job whose bar is under (x, y): its lane's whole row, 4 px either side."""
+        if not self.n_lanes:
+            return None
+        px, py, pw, _ph = self._plot
+        top = py - self._strip_h()
+        if not (top <= y < py) or not (px - 4 <= x <= px + pw + 4):
+            return None
+        lane = int((y - top - 2) // self.LANE)
+        now = time.time()
+        best = None
+        for i, (j, ln) in enumerate(zip(self.jobs, self.lanes)):
+            if ln == lane and self._x(j.start) - 4 <= x <= self._x(j.until(now)) + 4:
+                best = i  # later jobs are drawn on top: the last hit wins
+        return best
+
+    def _set_hover(self, idx: Optional[int]) -> None:
+        if idx != self.hover_job:
+            self.hover_job = idx
+            self.queue_draw()
+
+    def _on_tooltip(self, _w, x, y, _kbd, tooltip) -> bool:
+        idx = self._job_hit(x, y)
+        if idx is None:
+            return False
+        j = self.jobs[idx]
+        now = time.time()
+        if j.end is None:
+            when = "started %s · running for %s" % (when_text(j.start, now), _fmt_dur(now - j.start))
+        else:
+            when = "%s – %s · %s · %s" % (time.strftime("%H:%M", time.localtime(j.start)),
+                                          time.strftime("%H:%M", time.localtime(j.end)), _fmt_dur(j.end - j.start),
+                                          j.state)
+        tooltip.set_text("%s (job %d)\n%s" % (j.name, j.id, when))
+        return True
+
+    def _on_motion(self, _ctrl, x, y):
+        self._set_hover(self._job_hit(x, y))
         if not self._n():
             return
         pts = self.series[0].points
@@ -303,9 +388,12 @@ class TimeChart(_Chart):
         if self.axis_mode == "elapsed" and self.t_range:
             when = "at %s" % _fmt_elapsed(ts - self.t_range[0])
         else:
-            age = time.time() - ts
-            when = "now" if age < 2 else ("%d s ago" % age if age < 120 else "%d min ago" % (age // 60))
-        return "%s · %s" % (" · ".join(parts) or "no data", when)
+            when = when_text(ts)
+        text = "%s · %s" % (" · ".join(parts) or "no data", when)
+        running = [j.name for j in self.jobs_at(ts)]
+        if running:
+            text += " · running " + ", ".join(running[:2]) + (" +%d" % (len(running) - 2) if len(running) > 2 else "")
+        return text
 
     def _report(self) -> None:
         if self.on_cursor is not None:
@@ -321,8 +409,8 @@ class TimeChart(_Chart):
             ticks.append(v)
             v += step
         gutter = max(self.layout(self.fmt_tick(t)).get_pixel_size()[0] for t in ticks) + 8
-        px, py = gutter, self.PAD_T
-        pw, ph = max(10, width - gutter - self.PAD_R), max(10, height - self.PAD_T - self.AXIS_H)
+        px, py = gutter, self.PAD_T + self._strip_h()
+        pw, ph = max(10, width - gutter - self.PAD_R), max(10, height - py - self.AXIS_H)
         self._plot = (px, py, pw, ph)
 
         def y_of(val: float) -> float:
@@ -366,6 +454,8 @@ class TimeChart(_Chart):
             th = self.layout(self.threshold[1]).get_pixel_size()[1]
             ty = yy - th - 1 if yy - th - 1 >= py - 4 else yy + 2
             self.text(cr, self.threshold[1], px + pw - 2, ty, align="right", alpha=0.75)
+
+        self._draw_jobs(cr)
 
         n = self._n()
         if not n:
@@ -423,6 +513,53 @@ class TimeChart(_Chart):
             cr.set_source_rgba(*color("series", s.slot))
             cr.arc(x, yy, 4, 0, 2 * math.pi)  # 8px marker
             cr.fill()
+
+
+    def _draw_jobs(self, cr) -> None:
+        """The job strip above the plot, and hairlines where each job started and stopped
+        (the hovered job's run shaded)."""
+        if not self.n_lanes:
+            return
+        px, py, pw, ph = self._plot
+        t0, t1 = self._times()
+        now = time.time()
+        top = py - self._strip_h() + 2
+        cr.save()
+        cr.rectangle(px, top - 2, pw, py + ph - top + 2)
+        cr.clip()
+        cr.set_line_width(1)
+        order = [i for i in range(len(self.jobs)) if i != self.hover_job] + \
+            ([self.hover_job] if self.hover_job is not None else [])
+        for i in order:
+            j, lane = self.jobs[i], self.lanes[i]
+            end = j.until(now)
+            if end < t0 or j.start > t1:
+                continue
+            hot = i == self.hover_job
+            x0, x1 = self._x(j.start), self._x(end)
+            if hot:
+                cr.set_source_rgba(*self.ink(0.06))
+                cr.rectangle(x0, py, max(1.0, x1 - x0), ph)
+                cr.fill()
+            cr.set_source_rgba(*self.ink(0.55 if hot else 0.11))
+            for ts in (j.start, j.end):
+                if ts is not None and t0 <= ts <= t1:
+                    xx = round(self._x(ts)) + 0.5
+                    cr.move_to(xx, py)
+                    cr.line_to(xx, py + ph)
+                    cr.stroke()
+            y = top + lane * self.LANE
+            _rounded_rect(cr, x0, y, max(self.BAR, x1 - x0), self.BAR, self.BAR / 2)
+            cr.set_source_rgba(*self.ink(0.9 if hot else 0.5))
+            cr.fill()
+        cr.restore()
+
+
+def _fmt_dur(s: float) -> str:
+    s = int(max(0, s))
+    if s >= 3600:
+        return "%d h %02d min" % (s // 3600, (s % 3600) // 60)
+    return "%d min" % (s // 60) if s >= 60 else "%d s" % s
 
 
 def _segments(points, col, gap_s):

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import os
 import shlex
 import time
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 import gi
 
@@ -17,6 +18,7 @@ from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
 from .. import config  # noqa: E402
 from ..units import flag_dur, flag_size  # noqa: E402
 from .charts import Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
+from .timeseries import JobSpan, bucket_means  # noqa: E402
 from .widgets import (SOURCE, ChartCard, KeyedRows, StatTile, ago, detail_row, dur, gb, label,  # noqa: E402
                       legend, set_text, state_badge)
 
@@ -49,6 +51,10 @@ def _flow_add(fb: Gtk.FlowBox, w: Gtk.Widget) -> None:
     fb.append(child)
 
 
+def _fmt_secs(s: float) -> str:
+    return "%d-min" % round(s / 60) if s >= 60 else "%d-second" % round(s)
+
+
 def _section(title: str, subtitle: str = "") -> Gtk.Box:
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
     box.append(label(title, ["title-4"]))
@@ -72,13 +78,20 @@ class MonitorPage(Gtk.Box):
     """Live GPU monitor: headline numbers, time series, VRAM split, and every
     program on the GPU split into queued jobs vs. everything else."""
 
-    HISTORY_S = 15 * 60
+    HISTORY_S = 15 * 60  # ranges up to this use this window's own samples, about one a second
+    RANGES = ((60, "1 min"), (300, "5 min"), (900, "15 min"), (3600, "1 h"), (6 * 3600, "6 h"), (86400, "24 h"))
+    BUCKETS = 360        # longer ranges average the stored samples (every 5 s) into this many points
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
         self.samples: Deque[Dict[str, Any]] = deque(maxlen=self.HISTORY_S + 120)
-        self.window_s = 300
+        prefs = window.prefs
+        self.window_s = prefs["chart_range"] if prefs["chart_range"] in dict(self.RANGES) else 300
+        self.telemetry: List[tuple] = []
+        self.history: List[dict] = []
+        self.last_status: Optional[dict] = None
+        self._bucketed: Tuple[Any, list] = (None, [])
         box = _page_box()
 
         # headline stat tiles
@@ -89,24 +102,39 @@ class MonitorPage(Gtk.Box):
             _flow_add(tiles, t)
         box.append(tiles)
 
-        # range filter: one row above everything it scopes
+        # range and job overlay: one row above everything they scope
         head = self.live_head = Gtk.Box(spacing=12)  # stacked vertically by the window's narrow breakpoint
-        head.append(_section("Live", "Sampled about once a second since this window opened."))
-        head.get_first_child().set_hexpand(True)
-        ranges = Gtk.Box(valign=Gtk.Align.CENTER, halign=Gtk.Align.START)
-        ranges.add_css_class("linked")
+        intro = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        self.live_title = label("", ["title-4"])
+        self.live_sub = label("", ["dim-label"], wrap=True)
+        intro.append(self.live_title)
+        intro.append(self.live_sub)
+        head.append(intro)
+        controls = self.live_controls = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.START)
+        self.jobs_check = Gtk.CheckButton(label="Show jobs", active=prefs["chart_jobs"],
+                                          tooltip_text="Mark when each job started and stopped on the charts")
+        self.jobs_check.connect("toggled", self._on_jobs)
+        controls.append(self.jobs_check)
+        # One choice in two linked groups, this window's samples and the stored ones; the
+        # window's narrow breakpoint stacks them.
+        ranges = self.live_ranges = Gtk.Box(spacing=6, halign=Gtk.Align.START)
         first = None
-        for secs, text in ((60, "1 min"), (300, "5 min"), (900, "15 min")):
-            b = Gtk.ToggleButton(label=text)
-            if first is None:
-                first = b
-            else:
-                b.set_group(first)
-            b.connect("toggled", self._on_range, secs)
-            if secs == 300:
-                b.set_active(True)
-            ranges.append(b)
-        head.append(ranges)
+        for group in (self.RANGES[:3], self.RANGES[3:]):
+            linked = Gtk.Box(halign=Gtk.Align.START)
+            linked.add_css_class("linked")
+            for secs, text in group:
+                b = Gtk.ToggleButton(label=text)
+                if first is None:
+                    first = b
+                else:
+                    b.set_group(first)
+                if secs == self.window_s:
+                    b.set_active(True)
+                b.connect("toggled", self._on_range, secs)
+                linked.append(b)
+            ranges.append(linked)
+        controls.append(ranges)
+        head.append(controls)
         box.append(head)
 
         pct = lambda v: "%d%%" % round(v)  # noqa: E731
@@ -122,8 +150,10 @@ class MonitorPage(Gtk.Box):
             (lambda: color("series", 1), "Not queued", "")], legend_shape="box")
         self.card_temp = ChartCard("Temperature", self.c_temp)
         self.card_power = ChartCard("Power draw", self.c_power)
-        for c in (self.c_util, self.c_vram, self.c_temp, self.c_power):
+        self.charts = (self.c_util, self.c_vram, self.c_temp, self.c_power)
+        for c in self.charts:
             c.set_window(self.window_s)
+        self._describe_range()
         charts = _flow(2, 1)
         for card in (self.card_util, self.card_vram, self.card_temp, self.card_power):
             _flow_add(charts, card)
@@ -170,10 +200,97 @@ class MonitorPage(Gtk.Box):
 
     # ---------------------------------------------------------------- range
     def _on_range(self, button: Gtk.ToggleButton, secs: int) -> None:
+        if not button.get_active():
+            return
         self.window_s = secs
-        if button.get_active() and hasattr(self, "c_power"):
-            for c in (self.c_util, self.c_vram, self.c_temp, self.c_power):
-                c.set_window(secs)
+        self._save_pref("chart_range", secs)
+        for c in self.charts:
+            c.set_window(secs)
+        self._describe_range()
+        self._render_charts()
+
+    def _on_jobs(self, check: Gtk.CheckButton) -> None:
+        self._save_pref("chart_jobs", check.get_active())
+        self._render_charts()
+
+    def _save_pref(self, key: str, value) -> None:
+        from .dialogs import save_prefs
+
+        self.window.prefs[key] = value
+        try:
+            save_prefs(self.window.prefs)
+        except OSError:
+            pass  # a preference that isn't kept is no reason to complain
+
+    def _long(self) -> bool:
+        return self.window_s > self.HISTORY_S
+
+    def _describe_range(self) -> None:
+        if self._long():
+            set_text(self.live_title, "History")
+            set_text(self.live_sub, "Recorded every 5 s while this app is open or gpuq has jobs waiting or running; "
+                                    "gaps mean nothing was recording. Each point is a %s average."
+                     % _fmt_secs(self.window_s / self.BUCKETS))
+        else:
+            set_text(self.live_title, "Live")
+            set_text(self.live_sub, "Sampled about once a second since this window opened.")
+
+    def _series_rows(self) -> List[tuple]:
+        """(ts, util, used, queued, other, temp, power) for the selected range, VRAM in MB:
+        this window's own samples for short ranges, stored ones averaged for long ones."""
+        if not self._long():
+            return [(s["ts"], s["util"], s["used"], s["queued"], s["other"], s["temp"], s["power"])
+                    for s in self.samples]
+        width = self.window_s / self.BUCKETS
+        tele = self.telemetry
+        key = (len(tele), tele[-1][0] if tele else None, width)
+        if self._bucketed[0] != key:
+            since = time.time() - self.window_s - width
+            start = bisect.bisect_left(tele, (since,))
+            rows = [(t, u, used, q, None if used is None or q is None else max(0, used - q), temp, pw)
+                    for t, u, used, q, temp, pw in tele[start:]]
+            self._bucketed = (key, bucket_means(rows, width))
+        return self._bucketed[1]
+
+    def _job_spans(self) -> List[JobSpan]:
+        if not self.jobs_check.get_active():
+            return []
+        now = time.time()
+        st = self.last_status or {}
+        spans = [JobSpan(r["id"], r["name"] or "job %d" % r["id"], r["start_ts"], None, "running")
+                 for r in st.get("running", []) if r["start_ts"]]
+        spans += [JobSpan(r["id"], r["name"] or "job %d" % r["id"], r["start_ts"], r["end_ts"], r["state"])
+                  for r in self.history if r["start_ts"] and r["end_ts"] and r["end_ts"] > now - 86400 - 3600]
+        return sorted(spans, key=lambda j: j.start)
+
+    def _render_charts(self) -> None:
+        st = self.last_status
+        if st is None:
+            return
+        g = st["gpu"]
+        total = g["total_mb"] or 0
+        hold = st["policy"].get("max_temp_c")
+        rows = self._series_rows()
+        gap = 1.6 * self.window_s / self.BUCKETS if self._long() else 10.0
+        jobs = self._job_spans()
+        for c in self.charts:
+            c.gap_s = gap
+            c.set_jobs(jobs)
+        ts = [r[0] for r in rows]
+        to_gb = lambda mb: None if mb is None else mb / 1024  # noqa: E731
+        col = lambda i: list(zip(ts, (r[i] for r in rows)))  # noqa: E731
+        self.c_util.set_data([Series("GPU utilization", 0, col(1), fmt=lambda v: "%d%%" % round(v))])
+        self.c_vram.y_range = (0, max(1.0, round(total / 1024 * 2) / 2))  # whole card, e.g. 12 GB
+        self.c_vram.set_data([
+            Series("Queued jobs", 0, list(zip(ts, (to_gb(r[3]) for r in rows))), fmt=lambda v: "%.1f GB" % v),
+            Series("Not queued", 1, list(zip(ts, (to_gb(r[4]) for r in rows))), fmt=lambda v: "%.1f GB" % v),
+        ])
+        self.c_temp.threshold = (hold, "new co-runners held at %d °C" % hold) if hold else None
+        self.c_temp.set_data([Series("Temperature", 0, col(5), fmt=lambda v: "%d °C" % round(v))])
+        if g["power_limit_w"]:
+            self.c_power.y_range = (0, g["power_limit_w"] * 1.1)
+            self.c_power.threshold = (g["power_limit_w"], "limit %d W" % round(g["power_limit_w"]))
+        self.c_power.set_data([Series("Power", 0, col(6), fmt=lambda v: "%d W" % round(v))])
 
     # ------------------------------------------------------------ processes
     def _make_proc(self, p: dict) -> Adw.ActionRow:
@@ -213,7 +330,12 @@ class MonitorPage(Gtk.Box):
         set_text(row.sm, "%d%% SM" % p["sm_util"] if p.get("sm_util") is not None else "idle")
 
     # --------------------------------------------------------------- update
-    def update(self, st: dict) -> None:
+    def update(self, st: dict, telemetry: Optional[List[tuple]] = None, history: Optional[List[dict]] = None) -> None:
+        self.last_status = st
+        if telemetry is not None:
+            self.telemetry = telemetry
+        if history is not None:
+            self.history = history
         g, pol = st["gpu"], st["policy"]
         procs = st["processes"]
         queued_mb = sum(p["vram_mb"] for p in procs if p["job_id"])
@@ -242,24 +364,7 @@ class MonitorPage(Gtk.Box):
             "dialog-warning-symbolic" if limits else None)
 
         # charts
-        pts = list(self.samples)
-        ts = [s["ts"] for s in pts]
-        to_gb = lambda mb: None if mb is None else mb / 1024  # noqa: E731
-        self.c_util.set_data([Series("GPU utilization", 0, list(zip(ts, (s["util"] for s in pts))),
-                                     fmt=lambda v: "%d%%" % round(v))])
-        self.c_vram.y_range = (0, max(1.0, round(total / 1024 * 2) / 2))  # whole card, e.g. 12 GB
-        self.c_vram.set_data([
-            Series("Queued jobs", 0, list(zip(ts, (to_gb(s["queued"]) for s in pts))), fmt=lambda v: "%.1f GB" % v),
-            Series("Not queued", 1, list(zip(ts, (to_gb(s["other"]) for s in pts))), fmt=lambda v: "%.1f GB" % v),
-        ])
-        self.c_temp.threshold = (hold, "new co-runners held at %d °C" % hold) if hold else None
-        self.c_temp.set_data([Series("Temperature", 0, list(zip(ts, (s["temp"] for s in pts))),
-                                     fmt=lambda v: "%d °C" % round(v))])
-        if g["power_limit_w"]:
-            self.c_power.y_range = (0, g["power_limit_w"] * 1.1)
-            self.c_power.threshold = (g["power_limit_w"], "limit %d W" % round(g["power_limit_w"]))
-        self.c_power.set_data([Series("Power", 0, list(zip(ts, (s["power"] for s in pts))),
-                                      fmt=lambda v: "%d W" % round(v))])
+        self._render_charts()
         self.card_util.set_default_readout("now %s" % ("—" if g["util"] is None else "%d%%" % g["util"]))
         self.card_vram.set_default_readout("now %s of %s" % (gb(used), gb(total)))
         self.card_temp.set_default_readout("now %s" % ("—" if g["temp_c"] is None else "%d °C" % g["temp_c"]))

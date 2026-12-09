@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from gi.repository import GLib
 
-from ..client import Queue
+from ..client import GPU_SAMPLE_KEEP_S, Queue
 
 
 @dataclass
@@ -26,6 +26,8 @@ class Snapshot:
     status: Optional[Dict[str, Any]] = None
     history: List[Dict[str, Any]] = field(default_factory=list)
     profiles: List[Dict[str, Any]] = field(default_factory=list)
+    # GPU-wide samples of the last 25 h, oldest first: (ts, util, used_mb, queued_mb, temp_c, power_w)
+    telemetry: List[tuple] = field(default_factory=list)
     error: Optional[str] = None
 
 
@@ -37,6 +39,18 @@ class Poller(threading.Thread):
         self._wake = threading.Event()
         self._halt = threading.Event()
         self._actions: "_queue.Queue" = _queue.Queue()
+        self._telemetry: List[tuple] = []  # read incrementally: only rows newer than the last
+
+    def _read_telemetry(self, q: Queue) -> List[tuple]:
+        now = time.time()
+        last = self._telemetry[-1][0] if self._telemetry else now - GPU_SAMPLE_KEEP_S
+        self._telemetry.extend(q.gpu_history(last))
+        cut = 0
+        while cut < len(self._telemetry) and self._telemetry[cut][0] < now - GPU_SAMPLE_KEEP_S:
+            cut += 1
+        if cut:
+            del self._telemetry[:cut]
+        return list(self._telemetry)  # the UI thread gets its own copy
 
     def stop(self) -> None:
         self._halt.set()
@@ -74,7 +88,7 @@ class Poller(threading.Thread):
                 history = [dict(r) for r in conn.execute(
                     "SELECT * FROM jobs WHERE state NOT IN ('waiting','running') ORDER BY id DESC LIMIT 500")]
                 profiles = [dict(r) for r in conn.execute("SELECT * FROM profiles ORDER BY id DESC LIMIT 200")]
-                snap = Snapshot(time.time(), status, history, profiles)
+                snap = Snapshot(time.time(), status, history, profiles, self._read_telemetry(q))
             except Exception as e:
                 snap = Snapshot(time.time(), error="%s: %s" % (type(e).__name__, e))
                 if q is not None:

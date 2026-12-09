@@ -65,6 +65,18 @@ CREATE TABLE IF NOT EXISTS job_samples (
 );
 CREATE INDEX IF NOT EXISTS job_samples_job ON job_samples(job_id, ts);
 
+-- The whole GPU over time, for the app's long chart ranges: one row every few seconds
+-- while any gpuq process runs scheduling passes (the app, waiting or running jobs). 25 h.
+CREATE TABLE IF NOT EXISTS gpu_samples (
+    ts        REAL NOT NULL,
+    util      INTEGER,                -- device GPU-Util %
+    used_mb   INTEGER,                -- VRAM in use, all programs
+    queued_mb INTEGER,                -- of which gpuq's running jobs
+    temp_c    INTEGER,
+    power_w   REAL
+);
+CREATE INDEX IF NOT EXISTS gpu_samples_ts ON gpu_samples(ts);
+
 CREATE TABLE IF NOT EXISTS profiles (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id          INTEGER,
@@ -94,7 +106,8 @@ CREATE TABLE IF NOT EXISTS profiles (
 # Columns added after the first release, by name. Versions 4 (jobs.cancel_ts, Windows
 # port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
 # database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
-SCHEMA_VERSION = 7
+# 8: gpu_samples.
+SCHEMA_VERSION = 8
 ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"))
 
 
