@@ -54,6 +54,9 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/io.gpuq.Monitor.svg
 
 %changelog
+* Tue Dec 08 2026 Skytlz <Skytlz@users.noreply.github.com> - 0.1.0~rc3-1
+- Windows: piped output uses the console's code page
+
 * Tue Dec 08 2026 Skytlz <Skytlz@users.noreply.github.com> - 0.1.0~rc2-1
 - Queue order (gpuq move) and starting jobs ahead of the queue (gpuq start, run --now)
 - Windows build

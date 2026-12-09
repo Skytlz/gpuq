@@ -261,8 +261,8 @@ builds an Arch package. Each installs gpuq under `/usr/lib/gpuq` with `gpuq` on 
 and the app in the app grid:
 
 ```bash
-sudo apt install ./gpuq_0.1.0-rc2_all.deb          # Debian / Ubuntu
-sudo dnf install ./gpuq-0.1.0-rc2.noarch.rpm       # Fedora
+sudo apt install ./gpuq_0.1.0-rc3_all.deb          # Debian / Ubuntu
+sudo dnf install ./gpuq-0.1.0-rc3.noarch.rpm       # Fedora
 makepkg -si                                        # Arch, in packaging/arch
 gpuq install                                       # then, as each user whose programs go through the queue
 ```
