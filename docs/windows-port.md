@@ -53,7 +53,7 @@ unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
 **Running jobs** (`gpuq/runner.py`)
 - `gpuq run` starts the command suspended in a new process group, puts it in a Job Object (kill-on-close: if gpuq dies, the job dies), then resumes it. This uses documented calls only: OpenProcess, a Toolhelp thread snapshot and ResumeThread.
 - To stop a job, gpuq sends Ctrl+Break, then terminates the Job Object after 15 s (30 s for profiles).
-- The runner sets `GPUQ_BREAK_INTERRUPT=1`. The guard then maps SIGBREAK to `KeyboardInterrupt`, so a training script's save-on-interrupt code runs.
+- The runner sets `GPUQ_BREAK_INTERRUPT=1`. The guard then makes Ctrl+Break act like Ctrl+C, so a training script's save-on-interrupt code runs. It does this with a console control handler that raises a real SIGINT. A Python-level SIGBREAK handler isn't enough: on Windows only SIGINT wakes the main thread from `time.sleep()`, which CI showed.
 - `gpuq cancel` (or the app) records a cancel request in the database. The job's `gpuq run` checks for it and stops the job as above. A job queued by the guard alone (no wrapper) is terminated, like SIGTERM on Linux.
 - A process waiting in the queue can be interrupted with Ctrl+C or Ctrl+Break.
 

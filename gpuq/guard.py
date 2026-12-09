@@ -19,7 +19,7 @@ Otherwise it is submitted as a new job - with estimates from ``GPUQ_VRAM`` /
 until admitted. The slot is released at interpreter exit (or reaped if the
 process dies).
 
-On Windows, Ctrl+Break raises KeyboardInterrupt (like Ctrl+C) in programs started by
+On Windows, Ctrl+Break acts like Ctrl+C (KeyboardInterrupt) in programs started by
 ``gpuq run`` (it sets ``GPUQ_BREAK_INTERRUPT=1``) and in a process waiting for a slot:
 that is how gpuq stops a job gracefully there, since Windows has no SIGTERM to send.
 
@@ -54,24 +54,45 @@ def install() -> None:
         _break_as_interrupt()
 
 
+_BREAK_HANDLER = None
+
+
 def _break_as_interrupt():
-    """Windows: make Ctrl+Break raise KeyboardInterrupt, unless the program handles it.
+    """Windows: make Ctrl+Break act like Ctrl+C.
 
-    Returns the handler it replaced (to restore later), or None if nothing changed.
+    A console control handler turns Ctrl+Break into a real SIGINT. Unlike a Python-level
+    SIGBREAK handler, that wakes the main thread from time.sleep() and other waits, and
+    it runs the program's own SIGINT handling (KeyboardInterrupt by default).
+    Returns a function that undoes it, or None if it was already in place.
     """
-    import signal
-
-    sig = getattr(signal, "SIGBREAK", None)
-    if sig is None:
+    global _BREAK_HANDLER
+    if os.name != "nt" or _BREAK_HANDLER is not None:
         return None
-    try:
-        old = signal.getsignal(sig)
-        if old in (signal.SIG_DFL, None):
-            signal.signal(sig, signal.default_int_handler)
-            return old
-    except (ValueError, OSError):  # not the main thread
-        pass
-    return None
+    import ctypes
+    import signal
+    from ctypes import wintypes
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    def handler(event):
+        if event != 1:  # CTRL_BREAK_EVENT
+            return False
+        try:
+            signal.raise_signal(signal.SIGINT)  # runs Python's C handler: sets the flag, wakes sleep()
+        except Exception:
+            return False
+        return True
+
+    k32 = ctypes.WinDLL("kernel32")
+    if not k32.SetConsoleCtrlHandler(handler, True):
+        return None
+    _BREAK_HANDLER = handler  # keep the callback alive
+
+    def undo():
+        global _BREAK_HANDLER
+        k32.SetConsoleCtrlHandler(handler, False)
+        _BREAK_HANDLER = None
+
+    return undo
 
 
 def _cuda_hidden() -> bool:
@@ -293,17 +314,15 @@ def _acquire_locked(reason: str) -> None:
         client.log("job %d waiting for the GPU: position %d, %d running, waited %s" % (jid, pos, nrun, fmt_dur(waited)))
 
     timeout = os.environ.get("GPUQ_WAIT_TIMEOUT")
-    restore = _break_as_interrupt() if os.name == "nt" else None  # Ctrl+Break cancels the wait
+    undo_break = _break_as_interrupt()  # Windows: Ctrl+Break cancels the wait, like Ctrl+C
     try:
         state = q.wait_admitted(jid, on_wait=on_wait, timeout=float(timeout) if timeout else None)
     except BaseException:
         q.cancel(jid, reason="interrupted while waiting")
         raise
     finally:
-        if restore is not None:
-            import signal
-
-            signal.signal(signal.SIGBREAK, restore)
+        if undo_break is not None:
+            undo_break()
     if state != "running":
         raise _Refused("[gpuq] job %d was not admitted (%s); not starting CUDA" % (jid, state))
     if time.time() - t0 > 2:
