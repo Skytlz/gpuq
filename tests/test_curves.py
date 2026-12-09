@@ -1,20 +1,24 @@
 """Training curves: finding each job's files (gpuq/metrics.py, the guard's TensorBoard
-writer hook, ``gpuq run --tb``) and ``gpuq.metrics.log()``.
+writer hook, ``gpuq run --tb``), ``gpuq.metrics.log()``, and reading them (gpuq/curves.py).
 
 Fake ``tensorboard`` / ``tensorboardX`` packages stand in for the real ones; the
 programs run as real processes with the guard installed, against a scratch GPUQ_HOME.
+The reader's event files are made by a small encoder below (valid for TensorBoard too).
 """
 
 import glob
 import io
 import json
+import math
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import types
 import unittest
@@ -23,7 +27,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_integration as ti  # noqa: E402  (scratch GPUQ_HOME, fake GPU and torch)
 
-from gpuq import guard, metrics  # noqa: E402  (test_integration puts the checkout on sys.path)
+from gpuq import curves, guard, metrics  # noqa: E402  (test_integration puts the checkout on sys.path)
 
 WINDOWS = os.name == "nt"
 
@@ -697,6 +701,619 @@ class RunTb(CurvesBase):
         for j in self.jobs():
             if j["state"] in ("waiting", "running"):
                 self.gpuq("cancel", str(j["id"]))
+
+
+# ------------------------------------------------------------------- the reader
+# A small TensorBoard event file encoder: TFRecords with proper masked CRC32C, holding the
+# protobuf messages written field by field.
+
+
+def _crc32c_table():
+    table = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        table.append(c)
+    return table
+
+
+CRC32C_TABLE = _crc32c_table()
+
+
+def crc32c(data):
+    c = 0xFFFFFFFF
+    for b in data:
+        c = CRC32C_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+
+def masked_crc(data):
+    c = crc32c(data)
+    return (((c >> 15) | (c << 17)) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def tfrecord(payload):
+    head = struct.pack("<Q", len(payload))
+    return head + struct.pack("<I", masked_crc(head)) + payload + struct.pack("<I", masked_crc(payload))
+
+
+def pb_varint(n):
+    if n < 0:
+        n += 1 << 64  # int32/int64: ten bytes
+    out = bytearray()
+    while True:
+        b, n = n & 0x7F, n >> 7
+        if not n:
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def pb_key(field, wire_type):
+    return pb_varint(field << 3 | wire_type)
+
+
+def pb_int(field, n):
+    return pb_key(field, 0) + pb_varint(n)
+
+
+def pb_bytes(field, data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return pb_key(field, 2) + pb_varint(len(data)) + data
+
+
+def pb_double(field, x):
+    return pb_key(field, 1) + struct.pack("<d", x)
+
+
+def pb_float(field, x):
+    return pb_key(field, 5) + struct.pack("<f", x)
+
+
+FILE_VERSION = pb_double(1, 1.0) + pb_bytes(3, "brain.Event:2")  # every event file starts with it
+
+
+def event(step, wall, *values):
+    """An Event (wall_time 1, step 2) with a Summary (5) of ``values`` (encoded Summary.Values)."""
+    return pb_double(1, wall) + pb_int(2, step) + pb_bytes(5, b"".join(pb_bytes(1, v) for v in values))
+
+
+def simple(tag, x):
+    """A Summary.Value as torch and tensorboardX write scalars: tag (1), simple_value (2)."""
+    return pb_bytes(1, tag) + pb_float(2, x)
+
+
+def metadata(plugin):
+    return pb_bytes(9, pb_bytes(1, pb_bytes(1, plugin)))  # metadata.plugin_data.plugin_name
+
+
+def tensor(dtype, shape=(), content=None, vals=b""):
+    """A TensorProto: dtype (1), tensor_shape (2) of dims (2) with a size (1), tensor_content (4)."""
+    t = pb_int(1, dtype) + pb_bytes(2, b"".join(pb_bytes(2, pb_int(1, d)) for d in shape))
+    if content is not None:
+        t += pb_bytes(4, content)
+    return t + vals
+
+
+def tensor_value(tag, t, plugin="scalars"):
+    """A Summary.Value as TF2 writes scalars: tag, metadata naming the plugin, tensor (8)."""
+    return pb_bytes(1, tag) + (metadata(plugin) if plugin else b"") + pb_bytes(8, t)
+
+
+def write_events(path, *events, mode="wb"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, mode) as f:
+        for e in events:
+            f.write(tfrecord(e))
+
+
+def half_bits(x):
+    return struct.unpack("<H", struct.pack("<e", x))[0]
+
+
+def bf16_bits(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0] >> 16
+
+
+DT_FLOAT, DT_DOUBLE, DT_INT32, DT_STRING, DT_INT64, DT_BOOL, DT_BFLOAT16, DT_HALF = 1, 2, 3, 7, 9, 10, 14, 19
+
+
+class ReaderBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="gpuq-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {"GPUQ_HOME": os.path.join(self.tmp, "home")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GPUQ_JOB_ID", None)
+
+    def path(self, *parts):
+        return os.path.join(self.tmp, *parts)
+
+    def read(self, path, offset=0):
+        recs, off = curves.read_tb(path, offset)
+        return [(tag, step, value) for tag, step, _wall, value in recs], off
+
+    def jsonl(self, job, pid, *lines, mode="a"):
+        path = metrics.jsonl_path(job, pid)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, mode, encoding="utf-8") as f:
+            f.write("".join(lines))
+        return path
+
+
+class TbRead(ReaderBase):
+    """``read_tb()``: the scalars of an event file."""
+
+    def test_the_encoder(self):
+        self.assertEqual(crc32c(b"123456789"), 0xE3069283)  # the CRC-32C check value
+
+    def test_simple_values(self):
+        p = self.path("events.out.tfevents.1.host")
+        write_events(p, FILE_VERSION,
+                     event(10, 1000.5, simple("loss/entropy", 1.5), simple("kl", 0.25)),  # several per event
+                     event(-3, 1001.0, simple("loss/entropy", -2.0)),  # a negative step: ten bytes
+                     event(2**40, 1002.0, pb_bytes(7, "old_tf1_name") + pb_float(2, 4.0)),  # TF1: node_name
+                     # The summary before the step and wall time; an empty tag falls back to node_name.
+                     pb_bytes(5, pb_bytes(1, pb_bytes(1, "") + pb_bytes(7, "n") + pb_float(2, 8.0)))
+                     + pb_int(2, 7) + pb_double(1, 1003.0),
+                     event(11, 1004.0),  # no values
+                     pb_double(1, 1005.0) + pb_int(2, 12) + pb_bytes(6, "a log message"))
+        recs, off = curves.read_tb(p)
+        self.assertEqual(recs, [("loss/entropy", 10, 1000.5, 1.5), ("kl", 10, 1000.5, 0.25),
+                                ("loss/entropy", -3, 1001.0, -2.0), ("old_tf1_name", 2**40, 1002.0, 4.0),
+                                ("n", 7, 1003.0, 8.0)])
+        self.assertEqual(off, os.path.getsize(p))
+        self.assertIs(recs[0][0], recs[2][0], "the same tag is one string")
+        self.assertEqual(curves.read_tb(p, off), ([], off))
+
+    def test_tensor_scalars_of_every_dtype(self):
+        f32, f64 = (lambda x: struct.pack("<f", x)), (lambda x: struct.pack("<d", x))
+        cases = [
+            # tensor_content: raw little-endian
+            ("float", tensor(DT_FLOAT, content=f32(1.5)), 1.5),
+            ("double", tensor(DT_DOUBLE, content=f64(0.1)), 0.1),
+            ("int32", tensor(DT_INT32, content=struct.pack("<i", -7)), -7.0),
+            ("int64", tensor(DT_INT64, content=struct.pack("<q", 2**40)), float(2**40)),
+            ("bool", tensor(DT_BOOL, content=b"\x01"), 1.0),
+            ("half", tensor(DT_HALF, content=struct.pack("<e", 0.5)), 0.5),
+            ("bfloat16", tensor(DT_BFLOAT16, content=f32(1.5)[2:]), 1.5),
+            # the typed *_val fields, packed (as proto3 writes them)
+            ("float_val", tensor(DT_FLOAT, vals=pb_bytes(5, f32(2.5))), 2.5),
+            ("double_val", tensor(DT_DOUBLE, vals=pb_bytes(6, f64(0.2))), 0.2),
+            ("int_val", tensor(DT_INT32, vals=pb_bytes(7, pb_varint(-8))), -8.0),
+            ("int64_val", tensor(DT_INT64, vals=pb_bytes(10, pb_varint(-(2**40)))), -float(2**40)),
+            ("bool_val", tensor(DT_BOOL, vals=pb_bytes(11, pb_varint(0))), 0.0),
+            ("half_val", tensor(DT_HALF, vals=pb_bytes(13, pb_varint(half_bits(1.25)))), 1.25),
+            ("bf16_val", tensor(DT_BFLOAT16, vals=pb_bytes(13, pb_varint(bf16_bits(-2.0)))), -2.0),
+            # ... and not packed
+            ("float_val1", tensor(DT_FLOAT, vals=pb_float(5, 3.5)), 3.5),
+            ("double_val1", tensor(DT_DOUBLE, vals=pb_double(6, 0.3)), 0.3),
+            ("int_val1", tensor(DT_INT32, vals=pb_int(7, 9)), 9.0),
+            ("int64_val1", tensor(DT_INT64, vals=pb_int(10, 5)), 5.0),
+            ("bool_val1", tensor(DT_BOOL, vals=pb_int(11, 1)), 1.0),
+            ("half_val1", tensor(DT_HALF, vals=pb_int(13, half_bits(-0.75))), -0.75),
+            # one element in a shape of rank 1 and 2; no plugin named
+            ("shape1", tensor(DT_FLOAT, shape=(1,), content=f32(6.0)), 6.0),
+            ("shape11", tensor(DT_DOUBLE, shape=(1, 1), vals=pb_bytes(6, f64(7.0))), 7.0),
+        ]
+        values = [tensor_value(tag, t, plugin=None if tag.startswith("shape") else "scalars")
+                  for tag, t, _x in cases]
+        p = self.path("events.out.tfevents.2.host")
+        write_events(p, FILE_VERSION, event(5, 2000.0, *values))
+        recs, off = self.read(p)
+        self.assertEqual(recs, [(tag, 5, x) for tag, _t, x in cases])
+        self.assertEqual(off, os.path.getsize(p))
+
+    def test_other_values_are_skipped(self):
+        f32 = lambda x: struct.pack("<f", x)  # noqa: E731
+        first = [
+            FILE_VERSION,
+            event(1, 3000.0,
+                  tensor_value("two", tensor(DT_FLOAT, shape=(2,), content=f32(1) + f32(2))),
+                  tensor_value("histo", tensor(DT_DOUBLE, shape=(1, 3), content=struct.pack("<3d", 0, 1, 5)),
+                               "histograms"),
+                  tensor_value("hist1", tensor(DT_FLOAT, content=f32(1)), "histograms"),  # one element
+                  tensor_value("text", tensor(DT_STRING, vals=pb_bytes(8, "hello")), "text"),
+                  tensor_value("words", tensor(DT_STRING, vals=pb_bytes(8, "hi"))),
+                  tensor_value("empty", tensor(DT_FLOAT, shape=(0,))),
+                  tensor_value("unknown", tensor(DT_FLOAT, shape=(-1,), content=f32(1))),
+                  tensor_value("rank?", tensor(DT_FLOAT, content=f32(1)) + pb_bytes(2, pb_int(3, 1))),
+                  tensor_value("novalue", tensor(DT_FLOAT)),
+                  tensor_value("wrongtype", tensor(DT_FLOAT, vals=pb_bytes(6, struct.pack("<d", 1)))),
+                  pb_bytes(1, "image") + pb_bytes(4, pb_int(1, 2) + pb_int(2, 2)),
+                  pb_bytes(1, "old_histo") + pb_bytes(5, pb_double(1, 0.0)),
+                  pb_bytes(1, "hparams") + metadata("hparams"),  # metadata alone
+                  simple("ok", 1.0)),
+        ]
+        # TensorFlow 2 names the plugin with a tag's first value only.
+        later = [
+            event(2, 3001.0,
+                  tensor_value("hist1", tensor(DT_FLOAT, content=f32(2)), plugin=None),
+                  tensor_value("ok2", tensor(DT_FLOAT, content=f32(3)))),
+            event(3, 3002.0, tensor_value("ok2", tensor(DT_FLOAT, content=f32(4)), plugin=None)),
+        ]
+        expected = [("ok", 1, 1.0), ("ok2", 2, 3.0), ("ok2", 3, 4.0)]
+        p = self.path("events.out.tfevents.3.host")
+        write_events(p, *first, *later)
+        self.assertEqual(self.read(p)[0], expected)
+        # The same across calls, with the same dict for the plugins.
+        p = self.path("events.out.tfevents.4.host")
+        write_events(p, *first)
+        plugins = {}
+        recs, off = curves.read_tb(p, 0, plugins)
+        self.assertEqual(plugins, {"histo": "histograms", "hist1": "histograms", "text": "text", "hparams": "hparams",
+                                   "two": "scalars", "words": "scalars", "empty": "scalars", "unknown": "scalars",
+                                   "rank?": "scalars", "novalue": "scalars", "wrongtype": "scalars"})
+        write_events(p, *later, mode="ab")
+        recs += curves.read_tb(p, off, plugins)[0]
+        self.assertEqual([(tag, step, x) for tag, step, _wall, x in recs], expected)
+        self.assertIn(("hist1", 2, 2.0), self.read(p, off)[0], "without the dict, hist1 looks like a scalar")
+
+    def test_a_record_still_being_written_is_read_later(self):
+        recs = [tfrecord(FILE_VERSION)] + [tfrecord(event(i, 4000.0 + i, simple("x", i / 2))) for i in range(4)]
+        whole = b"".join(recs)
+        ends = [len(b"".join(recs[:i])) for i in range(len(recs) + 1)]
+        # In a record's header, its data, its CRC; one record more and a bit.
+        for cut in (ends[3] + 5, ends[3] + 12 + 3, ends[4] - 1, ends[4] - 4, ends[4] + 3):
+            p = self.path("events.out.tfevents.5.host")
+            with open(p, "wb") as f:
+                f.write(whole[:cut])
+            got, off = self.read(p)
+            self.assertEqual(off, max(e for e in ends if e <= cut), cut)
+            with open(p, "ab") as f:
+                f.write(whole[cut:])
+            more, off2 = self.read(p, off)
+            self.assertEqual(off2, len(whole))
+            self.assertEqual(got + more, [("x", i, i / 2) for i in range(4)], cut)
+
+    def test_malformed_records_are_skipped(self):
+        garbage = [
+            b"not a protobuf at all, just text",
+            b"\xff" * 20,  # a varint that never ends
+            pb_double(1, 1.0) + pb_key(5, 2) + pb_varint(100) + b"x",  # a summary past the end
+            pb_key(9, 7) + b"abc",  # wire type 7
+            pb_key(1, 1) + b"\0\0",  # half a double
+            b"",  # an empty record
+            # A good value, then a bad one: nothing from the record.
+            pb_double(1, 1.0) + pb_bytes(5, pb_bytes(1, simple("bad", 1.0)) + pb_bytes(1, b"\x0a\x05ab")),
+            event(1, 1.0, tensor_value("t", pb_bytes(2, pb_bytes(2, b"\x08")))),  # a dim's size cut short
+        ]
+        p = self.path("events.out.tfevents.6.host")
+        write_events(p, FILE_VERSION, event(1, 5000.0, simple("x", 1.0)), *garbage, event(2, 5001.0, simple("x", 2.0)))
+        self.assertEqual(self.read(p), ([("x", 1, 1.0), ("x", 2, 2.0)], os.path.getsize(p)))
+
+    def test_read_in_small_chunks(self):
+        p = self.path("events.out.tfevents.7.host")
+        write_events(p, FILE_VERSION, *[event(i, 6000.0 + i, simple("a", i), simple("b", -i)) for i in range(50)])
+        whole = curves.read_tb(p)
+        with mock.patch.object(curves, "_CHUNK", 7):  # a record never fits in one
+            self.assertEqual(curves.read_tb(p), whole)
+        self.assertEqual(len(whole[0]), 100)
+
+    def test_a_file_that_cannot_be_read(self):
+        with self.assertRaises(OSError):
+            curves.read_tb(self.path("missing"))
+
+
+class JsonlRead(ReaderBase):
+    """``read_jsonl()``: the files of ``gpuq.metrics.log()``."""
+
+    def test_lines(self):
+        path = self.jsonl(7, 100, *[
+            '{"step": 1, "ts": 100.0, "values": {"loss": 0.5, "kl": null, "acc/top1": 3}}\n',
+            "not json\n",
+            "[1, 2]\n",
+            '{"step": "x", "values": {"a": 1}}\n',
+            '{"step": 2.5, "values": {"a": 1}}\n',
+            '{"step": 2.0, "ts": 101, "values": {"loss": 0.25, "s": "str", "b": true, "d": {}}}\n',
+            '{"step": 3, "values": [1]}\n',
+            '{"values": {"a": 1}}\n',
+            '{"step": true, "values": {"a": 1}}\n',
+            "\n",
+            '{"step": 4, "values": {"loss": 0.125}}\n',  # no time
+            '{"step": 8, "ts": NaN, "values": {"y": 1}}\n',
+        ])
+        with open(path, "ab") as f:
+            f.write(b'{"step": 9, "values": {"\xff": 1}}\n')  # not UTF-8
+        self.jsonl(7, 100, '{"step": 5, "ts": 103.0, "values": {"loss": 0.1')  # still being written
+        recs, off = curves.read_jsonl(path)
+        self.assertEqual(recs, [("loss", 1, 100.0, 0.5), ("acc/top1", 1, 100.0, 3.0), ("loss", 2, 101.0, 0.25),
+                                ("loss", 4, 0.0, 0.125), ("y", 8, 0.0, 1.0)])
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertEqual(off, data.index(b'{"step": 5'))
+        self.jsonl(7, 100, '}}\n{"step": 6, "ts": 104.0, "values": {"loss": 0.0}}\n')
+        recs, off2 = curves.read_jsonl(path, off)
+        self.assertEqual(recs, [("loss", 5, 103.0, 0.1), ("loss", 6, 104.0, 0.0)])
+        self.assertEqual(off2, os.path.getsize(path))
+
+    def test_lines_of_log(self):
+        with mock.patch.dict(os.environ, {"GPUQ_JOB_ID": "7"}):
+            metrics._reset()
+            self.addCleanup(metrics._reset)
+            metrics.log(1, {"loss/entropy": 1.5, "nan": math.nan}, kl=0.25)
+            metrics.log(2, kl=0.5)
+        recs, _off = curves.read_jsonl(metrics.jsonl_path(7, os.getpid()))
+        self.assertEqual([(t, s, v) for t, s, _w, v in recs], [("loss/entropy", 1, 1.5), ("kl", 1, 0.25), ("kl", 2, 0.5)])
+
+
+class JobSources(ReaderBase):
+    """``job_sources()``: the files of a job."""
+
+    def note(self, job, kind, path):
+        metrics.note_source(job, kind, path)
+
+    def event_file(self, folder, epoch, name=None):
+        path = os.path.join(folder, name or "events.out.tfevents.%d.host.1.0" % epoch)
+        write_events(path, FILE_VERSION)
+        return path
+
+    def test_tb_lines_and_jsonl_files(self):
+        a = self.event_file(self.path("logs", "run"), 1)
+        b = self.path("logs", "run", "events.out.tfevents.2.host.1.0")  # not there yet
+        for path in (a, b, a):
+            self.note(7, "tb", path)
+        with open(metrics.sources_path(7), "a") as f:
+            f.write("not json\n[]\n" + "\n".join(json.dumps(r) for r in [
+                {"kind": "tb"}, {"kind": "tb", "path": "relative/file"}, {"kind": "tb", "path": 5},
+                {"kind": "tb", "path": self.path("nul\0")}, {"kind": "other", "path": self.path("x")}]) + "\n")
+            f.write('{"kind": "tb", "path": "%s/half' % self.tmp)  # a line being written
+        jsonl = [self.jsonl(7, pid, '{"step": 1, "values": {"x": 1}}\n') for pid in (100, 20)]
+        for name in ("7.x.jsonl", "70.1.jsonl", "7.5.jsonl.bak", "7.sources.tmp"):
+            open(os.path.join(metrics.metrics_dir(), name), "w").close()
+        self.assertEqual(curves.job_sources(7), [
+            curves.Source("tb", a, ""), curves.Source("tb", b, ""),
+            curves.Source("jsonl", jsonl[1], ""), curves.Source("jsonl", jsonl[0], ""),  # by pid
+        ])
+        self.assertEqual(curves.job_sources(8), [])
+        # Symlinked paths are made real: the same file once.
+        if not WINDOWS:
+            os.symlink(self.path("logs"), self.path("link"))
+            self.note(7, "tb", self.path("link", "run", os.path.basename(a)))
+            self.assertEqual([s.path for s in curves.job_sources(7)][:2], [a, b])
+
+    def test_tb_folders(self):
+        start = 1765300000.0
+        tb = self.path("tb")
+        old = self.event_file(tb, start - 3600)  # an earlier run's
+        train = self.event_file(os.path.join(tb, "train"), start + 5)
+        val = self.event_file(os.path.join(tb, "validation"), start + 6)
+        self.event_file(os.path.join(tb, ".hidden"), start + 5)
+        open(os.path.join(tb, "train", "notes.txt"), "w").close()
+        odd = self.event_file(tb, None, "events.out.tfevents.odd-name")  # by mtime
+        os.utime(odd, (start + 7, start + 7))
+        odd_old = self.event_file(tb, None, "events.out.tfevents.v2")
+        os.utime(odd_old, (start - 3600, start - 3600))
+        early = self.event_file(os.path.join(tb, "train"), start - 30)  # within the minute before the start
+        self.note(8, "tbdir", tb)
+        self.note(8, "tbdir", tb)
+        self.note(8, "tbdir", self.path("not-there"))
+
+        self.assertEqual(curves.job_sources(8), [], "not started: none of a folder's files")
+        got = curves.job_sources(8, start)
+        self.assertEqual(sorted(got), sorted([
+            curves.Source("tb", odd, ""),
+            curves.Source("tb", early, "train"), curves.Source("tb", train, "train"),
+            curves.Source("tb", val, "validation")]))
+        self.assertNotIn(old, [s.path for s in got])
+        # Files created after the job ended are another job's.
+        self.assertEqual(curves.job_sources(8, start, start + 5.5),
+                         [curves.Source("tb", early, ""), curves.Source("tb", train, "")])
+        # Folders of tb lines and of --tb folders together: relative to their common parent.
+        self.note(8, "tb", self.path("logs", "events.out.tfevents.9.host.1.0"))
+        labels = {s.path: s.label for s in curves.job_sources(8, start)}
+        self.assertEqual(labels[train], "tb/train")
+        self.assertEqual(labels[odd], "tb")
+        self.assertEqual(labels[self.path("logs", "events.out.tfevents.9.host.1.0")], "logs")
+
+    def test_a_huge_folder_is_not_walked_whole(self):
+        tb = self.path("tb")
+        for i in range(5):
+            self.event_file(os.path.join(tb, "d%d" % i), 1000 + i)
+        self.note(9, "tbdir", tb)
+        with mock.patch.object(curves, "MAX_TBDIR_FOLDERS", 3):
+            self.assertEqual(len(curves.job_sources(9, 1000)), 2)  # tb itself, then d0 and d1
+        self.assertEqual(len(curves.job_sources(9, 1000)), 5)
+
+
+class CurvesRead(ReaderBase):
+    """``Curves``: a job's curves, read as its files appear and grow."""
+
+    def setUp(self):
+        super().setUp()
+        self.ev = self.path("logs", "events.out.tfevents.1.host.1.0")
+
+    def test_files_that_appear_and_grow(self):
+        metrics.note_source(7, "tb", self.ev)
+        c = curves.Curves(7)
+        self.assertEqual((c.tags(), c.last_step, c.last_wall, c.generation, c.sources()), ([], None, None, 0, ()))
+        self.assertTrue(c.refresh())  # the source, not there yet
+        self.assertEqual(c.sources(), (curves.SourceState("tb", self.ev, "", False, 0),))
+        self.assertFalse(c.refresh())
+        self.assertEqual(c.generation, 1)
+
+        write_events(self.ev, FILE_VERSION, event(1, 100.0, simple("loss", 4.0), simple("kl", 0.1)),
+                     event(2, 101.0, simple("loss", 3.0)))
+        self.assertTrue(c.refresh())
+        self.assertEqual(c.tags(), ["kl", "loss"])
+        self.assertEqual(c.series("loss"), ((1, 4.0, 100.0), (2, 3.0, 101.0)))
+        self.assertEqual(c.series("nothing"), ())
+        self.assertIsNone(c.summary("nothing"))
+        self.assertFalse(c.refresh())
+
+        tail = tfrecord(event(4, 103.0, simple("loss", 5.0)))
+        with open(self.ev, "ab") as f:
+            f.write(tfrecord(event(3, 102.0, simple("loss", math.nan))) + tail[:10])
+        self.assertTrue(c.refresh())
+        self.assertEqual([p[0] for p in c.series("loss")], [1, 2, 3])
+        with open(self.ev, "ab") as f:
+            f.write(tail[10:])
+        log = self.jsonl(7, 55, '{"step": 3, "ts": 102.5, "values": {"loss": 2.5, "lr": 0.01}}\n')
+        self.assertTrue(c.refresh())
+        pts = c.series("loss")
+        self.assertEqual([(s, w) for s, _v, w in pts], [(1, 100.0), (2, 101.0), (3, 102.0), (3, 102.5), (4, 103.0)])
+        self.assertTrue(math.isnan(pts[2][1]))
+        self.assertEqual(c.summary("loss"), curves.Summary(5, 1, 4, 5.0, 2.5, 5.0))  # min/max: finite values
+        self.assertEqual(c.summary("lr"), curves.Summary(1, 3, 3, 0.01, 0.01, 0.01))
+        self.assertEqual((c.last_step, c.last_wall), (4, 103.0))
+        self.assertEqual(c.sources(), (curves.SourceState("tb", self.ev, "", True, 5),
+                                       curves.SourceState("jsonl", log, "", True, 2)))
+        self.assertEqual(c.generation, 4)
+        self.assertFalse(c.refresh())
+
+    def test_files_of_a_restarted_writer_make_one_series(self):
+        second = self.path("logs", "events.out.tfevents.2.host.1.0")
+        write_events(self.ev, FILE_VERSION, *[event(s, 100.0 + s, simple("loss", s)) for s in (1, 2, 3)])
+        write_events(second, FILE_VERSION, *[event(s, 200.0 + s, simple("loss", -s)) for s in (2, 3, 4)])
+        metrics.note_source(7, "tb", second)  # (in no particular order)
+        metrics.note_source(7, "tb", self.ev)
+        c = curves.Curves(7)
+        c.refresh()
+        self.assertEqual(c.series("loss"), ((1, 1.0, 101.0), (2, 2.0, 102.0), (2, -2.0, 202.0),
+                                            (3, 3.0, 103.0), (3, -3.0, 203.0), (4, -4.0, 204.0)))
+        self.assertEqual(c.summary("loss"), curves.Summary(6, 1, 4, -4.0, -4.0, 3.0))
+        # Earlier steps arriving later are sorted in.
+        with open(self.ev, "ab") as f:
+            f.write(tfrecord(event(0, 99.0, simple("loss", 9.0))))
+        self.assertTrue(c.refresh())
+        self.assertEqual([p[0] for p in c.series("loss")], [0, 1, 2, 2, 3, 3, 4])
+        self.assertEqual(c.summary("loss"), curves.Summary(7, 0, 4, -4.0, -4.0, 9.0))
+
+    def test_a_file_that_shrank_is_read_again(self):
+        metrics.note_source(7, "tb", self.ev)
+        write_events(self.ev, FILE_VERSION, *[event(s, 100.0 + s, simple("loss", s)) for s in (1, 2, 3)])
+        c = curves.Curves(7)
+        c.refresh()
+        self.assertEqual(len(c.series("loss")), 3)
+        write_events(self.ev, FILE_VERSION, event(1, 300.0, simple("acc", 0.5)))  # rewritten, shorter
+        self.assertTrue(c.refresh())
+        self.assertEqual((c.tags(), c.series("acc")), (["acc"], ((1, 0.5, 300.0),)))
+        self.assertEqual(c.sources()[0].points, 1)
+        os.remove(self.ev)
+        self.assertTrue(c.refresh())
+        self.assertEqual((c.tags(), c.last_step, c.last_wall), ([], None, None))
+        self.assertEqual(c.sources(), (curves.SourceState("tb", self.ev, "", False, 0),))
+
+    def test_a_second_folder_adds_labels(self):
+        tb = self.path("tb")
+        train = os.path.join(tb, "train", "events.out.tfevents.1000.host.1.0")
+        val = os.path.join(tb, "validation", "events.out.tfevents.1001.host.1.0")
+        write_events(train, FILE_VERSION, event(1, 1000.0, simple("epoch_loss", 0.5)))
+        metrics.note_source(9, "tbdir", tb)
+        c = curves.Curves(9)
+        self.assertFalse(c.refresh())  # not started: nothing
+        c.start_ts = 1000.0
+        self.assertTrue(c.refresh())
+        self.assertEqual(c.tags(), ["epoch_loss"])
+        write_events(val, FILE_VERSION, event(1, 1001.0, simple("epoch_loss", 0.75)))
+        self.assertTrue(c.refresh())
+        self.assertEqual(c.tags(), ["train/epoch_loss", "validation/epoch_loss"])
+        self.assertEqual(c.series("validation/epoch_loss"), ((1, 0.75, 1001.0),))
+        self.assertEqual([(s.label, s.points) for s in c.sources()], [("train", 1), ("validation", 1)])
+        c.end_ts = 1000.5  # the job ended before the second file: another job's
+        self.assertTrue(c.refresh())
+        self.assertEqual(c.tags(), ["epoch_loss"])
+
+    def test_bad_files_do_not_stop_it(self):
+        os.makedirs(self.ev)  # a folder where the file should be
+        metrics.note_source(7, "tb", self.ev)
+        good = self.path("logs2", "events.out.tfevents.1.host.1.0")
+        write_events(good, FILE_VERSION, event(1, 1.0, simple("x", 1.0)))
+        metrics.note_source(7, "tb", good)
+        c = curves.Curves(7)
+        self.assertTrue(c.refresh())
+        self.assertEqual(c.tags(), ["logs2/x"])
+
+    def test_reading_while_another_thread_refreshes(self):
+        metrics.note_source(7, "tb", self.ev)
+        write_events(self.ev, FILE_VERSION)
+        c = curves.Curves(7)
+        stop = threading.Event()
+
+        def refresher():
+            while not stop.is_set():
+                c.refresh()
+
+        t = threading.Thread(target=refresher)
+        t.start()
+        try:
+            for step in range(300):
+                with open(self.ev, "ab") as f:
+                    f.write(tfrecord(event(step, 100.0 + step, simple("a", step), simple("b", -step))))
+                snap = c.snapshot()
+                for tag in snap.tags():
+                    pts, summ = snap.series(tag), snap.summary(tag)
+                    self.assertEqual((summ.count, summ.last_step), (len(pts), pts[-1][0]))
+                    self.assertEqual([p[0] for p in pts], list(range(len(pts))))
+        finally:
+            stop.set()
+            t.join()
+        c.refresh()
+        self.assertEqual([len(c.series(t)) for t in c.tags()], [300, 300])
+
+
+class Helpers(unittest.TestCase):
+    def test_downsample(self):
+        pts = [(i, float(i), 0.0) for i in range(10)]
+        self.assertEqual([p[0] for p in curves.downsample(pts, 4)], [0, 3, 6, 9])
+        self.assertEqual([p[0] for p in curves.downsample(pts, 3)], [0, 5, 9])
+        self.assertEqual(curves.downsample(pts, 10), pts)
+        self.assertEqual(curves.downsample(tuple(pts), 50), pts)
+        self.assertEqual(curves.downsample(pts, 1), [pts[-1]])
+        self.assertEqual(curves.downsample(pts, 0), [])
+        self.assertEqual(curves.downsample([], 5), [])
+        for n in range(2, 60):
+            for m in range(2, n + 2):
+                got = curves.downsample(list(range(n)), m)
+                self.assertEqual(len(got), min(n, m))
+                self.assertEqual((got[0], got[-1]), (0, n - 1))
+                self.assertEqual(got, sorted(set(got)))
+                if m < n:  # evenly spread: gaps differ by one at most
+                    gaps = {b - a for a, b in zip(got, got[1:])}
+                    self.assertLessEqual(max(gaps) - min(gaps), 1, (n, m))
+
+    def test_smooth(self):
+        # By hand, as TensorBoard: last = last*w + (1-w)*v; shown: last / (1 - w**n).
+        self.assertEqual(curves.smooth([1.0, 2.0, 3.0], 0.5), [1.0, 1.25 / 0.75, 2.125 / 0.875])
+        got = curves.smooth([1.0, math.nan, 2.0, math.inf, 3.0, -math.inf], 0.5)  # not fed into the average
+        self.assertEqual(got[0::2], [1.0, 1.25 / 0.75, 2.125 / 0.875])
+        self.assertTrue(math.isnan(got[1]))
+        self.assertEqual(got[3::2], [math.inf, -math.inf])
+        vals = [0.3, -1.0, 2.5, 0.0, 7.0]
+        w = 0.6
+        for n, s in enumerate(curves.smooth(vals, w), 1):
+            ema = sum((1 - w) * w ** (n - k) * v for k, v in enumerate(vals[:n], 1))
+            self.assertAlmostEqual(s, ema / (1 - w ** n))
+        self.assertEqual(curves.smooth(vals, 0), vals)
+        self.assertEqual(curves.smooth(vals, -1), vals)
+        self.assertEqual(curves.smooth([0.1] * 5, 0.9), [0.1] * 5)  # constant: as it is
+        self.assertEqual(curves.smooth([], 0.9), [])
+        big = curves.smooth([1.0, 2.0], 5)  # TensorBoard's highest weight
+        self.assertAlmostEqual(big[1], (0.999 * 0.001 + 0.001 * 2) / (1 - 0.999 ** 2))
+
+
+REAL_EVENT_FILE = "/home/skytl/Documents/claude_factorio/runs/sim_od_s1/tb/events.out.tfevents.1796766804.TARDIS.932675.0"
+
+
+@unittest.skipUnless(os.path.exists(REAL_EVENT_FILE), "the real event file is not on this machine")
+class RealFile(ReaderBase):
+    """A 2.3 MB event file written by torch's SummaryWriter during a real training run."""
+
+    def test_read(self):
+        t0 = time.perf_counter()
+        metrics.note_source(1, "tb", REAL_EVENT_FILE)
+        c = curves.Curves(1)
+        c.refresh()
+        took = time.perf_counter() - t0
+        for tag in ("loss/entropy", "loss/approx_kl"):
+            s = c.summary(tag)
+            self.assertEqual((s.count, s.first_step, s.last_step), (763, 262144, 200015872), tag)
+        self.assertAlmostEqual(c.summary("episode/return_mean").last_value, 130.8, places=1)
+        self.assertEqual(c.last_step, 200015872)
+        self.assertLess(took, 2.0)  # about 0.1 s here; generous for a busy machine
 
 
 if __name__ == "__main__":
