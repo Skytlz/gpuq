@@ -339,7 +339,11 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         signal.signal(signal.SIGHUP, forward)
 
     # Windows: `gpuq cancel` cannot signal this process, so it records a request we poll.
-    stopping = _Escalation([(0, child.interrupt), (15, child.kill)])
+    def give_up():
+        log("job %d did not stop within 15s of Ctrl+Break; terminating it" % jid)
+        child.kill()
+
+    stopping = _Escalation([(0, child.interrupt), (15, give_up)])
     while True:
         try:
             rc = child.proc.wait(timeout=SAMPLE_EVERY_S)

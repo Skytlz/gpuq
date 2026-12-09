@@ -453,9 +453,10 @@ class WindowsStop(Base):
         r = subprocess.run(GPUQ + ["cancel", str(job["id"])], env=self.env, capture_output=True, text=True)
         self.assertIn("stop", r.stdout + r.stderr)
         rc, _, err = self.wait_all([p], timeout=60)[0]
-        self.assertEqual(rc, 5, err)  # KeyboardInterrupt reached the program: it saved and exited
         with open(log) as f:
-            self.assertIn("saved", f.read())
+            text = f.read()
+        self.assertEqual(rc, 5, err + "\nlog: " + text)  # KeyboardInterrupt reached the program: it saved and exited
+        self.assertIn("saved", text)
         self.assertFalse(process_alive(job["child_pid"]))
 
     def test_ctrl_break_to_gpuq_run_is_passed_on(self):
