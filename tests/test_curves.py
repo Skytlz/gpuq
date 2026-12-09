@@ -2380,3 +2380,32 @@ class RealTorch(CurvesBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewJobStartsClean(CurvesBase):
+    """Job ids are never reused within one queue.db; a queue whose queue.db was deleted starts
+    them over, and its old metrics files must not join the new jobs."""
+
+    def test_a_new_job_does_not_inherit_old_files_of_its_id(self):
+        from gpuq import client, db
+
+        folder = os.path.join(self.home, "metrics")
+        os.makedirs(folder)
+        stale = ["1.sources", "1.4242.jsonl"]
+        kept = ["10.sources", "11.4242.jsonl", "1.notes", "1.x.jsonl"]
+        for name in stale + kept:
+            with open(os.path.join(folder, name), "w") as f:
+                f.write('{"kind": "tb", "path": "/old/events.out.tfevents.1.h.1.0"}\n')
+        with mock.patch.dict(os.environ, {"GPUQ_HOME": self.home}):
+            q = client.Queue(db.DB(os.path.join(self.home, "queue.db")))
+            try:
+                jid = q.submit(name="new", cmd="python train.py", source="run", vram_mb=1024, util=50,
+                               time_s=60, exclusive=False)
+            finally:
+                q.db.close()
+        self.assertEqual(jid, 1)
+        self.assertEqual(sorted(os.listdir(folder)), sorted(kept))
+
+    def test_forget_without_a_metrics_folder(self):
+        with mock.patch.dict(os.environ, {"GPUQ_HOME": os.path.join(self.tmp, "nowhere")}):
+            metrics.forget(5)  # nothing to delete, nothing raised

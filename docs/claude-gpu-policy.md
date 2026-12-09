@@ -40,7 +40,11 @@ and wait longer.
    gpuq run --from-profile <id> -- python train.py      # same thing, from the stored profile
    ```
    Run it in the background whenever it may wait in the queue or run longer than
-   ~1 minute, and check on it with `gpuq status`.
+   ~1 minute, and check on it with `gpuq status`. To see how its training is going,
+   `gpuq metrics <id>` lists every scalar it logged (loss, KL, return, ...; `--json`
+   for last/min/max), and `gpuq metrics <id> 'loss/*' --json --max-points 50` the
+   matching tags' points. TensorBoard writers (SummaryWriter, Lightning, HF Trainer,
+   SB3) are found on their own; for TensorFlow/Keras logs add `--tb <logdir>` to `gpuq run`.
 
 ### Rules
 

@@ -78,6 +78,25 @@ def _open_append(path: str) -> int:
     return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
 
 
+def forget(job_id) -> None:
+    """Delete job ``job_id``'s metrics files (its sources and its .jsonl files), for a new
+    job whose id an earlier queue (since deleted) had already used. Never raises."""
+    try:
+        prefix = "%d." % int(job_id)
+        folder = metrics_dir()
+        for name in os.listdir(folder):
+            rest = name[len(prefix):] if name.startswith(prefix) else ""
+            if rest == "sources" or (rest.endswith(".jsonl") and rest[:-len(".jsonl")].isdigit()):
+                try:
+                    os.unlink(os.path.join(folder, name))
+                except OSError as e:
+                    _debug("could not delete %s (%r)" % (name, e))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        _debug("could not forget job %r's files (%r)" % (job_id, e))
+
+
 def _append_line(path: str, line: str) -> None:
     """Append one line with a single write, so lines from several processes of a job
     don't interleave (O_APPEND on a local disk)."""

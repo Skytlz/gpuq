@@ -43,8 +43,9 @@ only when it fits.
   an SQLite transaction. There is nothing to keep alive; jobs whose owner died
   are reaped, and a reused PID is never mistaken for its owner.
 - **See everything.** A GTK 4 / libadwaita app shows live GPU charts, every
-  process on the GPU (queued or not), the queue with ETAs, and a log of every
-  job with the VRAM and GPU time it really used.
+  process on the GPU (queued or not), the queue with ETAs, a log of every job
+  with the VRAM and GPU time it really used, and each job's training curves
+  (loss, KL, return, ...), found in its TensorBoard logs.
 - **Made for AI agents.** A drop-in [`CLAUDE.md` policy](docs/claude-gpu-policy.md)
   makes every Claude Code session measure its GPU jobs and queue them.
 - **Zero dependencies.** Standard-library Python, so the guard works inside
@@ -79,7 +80,7 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 <td width="50%" valign="top"><img src="docs/screenshots/queue-light.png" alt="Queue page: capacity meters, running jobs with progress, waiting jobs with ETAs"><br>
 <b>Queue</b>: capacity left, running jobs against their time estimates, waiting jobs in order with ETAs.</td>
 <td width="50%" valign="top"><img src="docs/screenshots/job-dark.png" alt="Job details: VRAM and GPU use over the run"><br>
-<b>Job details</b>: VRAM and GPU use over the whole run, against the estimates it was submitted with.</td>
+<b>Job details</b>: VRAM and GPU use over the whole run, against the estimates it was submitted with, and the job's <a href="#training-curves">training curves</a> when it logs any.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/screenshots/programs-dark.png" alt="Programs on the GPU, split into queued jobs and programs outside the queue"><br>
@@ -133,7 +134,7 @@ is no service to keep alive.
 
 | Layer | What it catches | How |
 |---|---|---|
-| **Guard** (`pyhook/sitecustomize.py` → `gpuq/guard.py`) | *Every* Python process with `pyhook` on `PYTHONPATH` (installed into `~/.bashrc` and `~/.config/environment.d`) | Wraps `torch.cuda._lazy_init`, the single choke point for first CUDA use from Python *and* C++ (`.cuda()`, `device="cuda"`). Frameworks that grab the GPU eagerly (`cupy`, `jax`, `tensorflow`, `pycuda.autoinit`, `numba.cuda`) are gated at import. An unsubmitted process is queued (as **exclusive** unless it sets `GPUQ_VRAM`/`GPUQ_UTIL`/`GPUQ_TIME`) and blocks until admitted. |
+| **Guard** (`pyhook/sitecustomize.py` → `gpuq/guard.py`) | *Every* Python process with `pyhook` on `PYTHONPATH` (installed into `~/.bashrc` and `~/.config/environment.d`) | Wraps `torch.cuda._lazy_init`, the single choke point for first CUDA use from Python *and* C++ (`.cuda()`, `device="cuda"`). Frameworks that grab the GPU eagerly (`cupy`, `jax`, `tensorflow`, `pycuda.autoinit`, `numba.cuda`) are gated at import. An unsubmitted process is queued (as **exclusive** unless it sets `GPUQ_VRAM`/`GPUQ_UTIL`/`GPUQ_TIME`) and blocks until admitted. TensorBoard's writer modules are watched too, but never queue anything: the guard only notes the event files they open, for the [training curves](#training-curves). |
 | **Wrapper** (`gpuq run`) | Jobs submitted with estimates | Queues with declared VRAM / saturation / runtime, runs the command when admitted, records its real usage, and warns on overruns. The guard inside the child sees that an ancestor holds a slot and lets it through. |
 | **Policy** ([`docs/claude-gpu-policy.md`](docs/claude-gpu-policy.md)) | Claude Code sessions | Copied into `~/.claude/CLAUDE.md`: every session measures VRAM, GPU saturation and time to complete with `gpuq profile` before submitting with `gpuq run`. The guard prints a reminder when a Claude session skips this. |
 
@@ -221,6 +222,125 @@ jobs stacked under everything else; the Job Log and job details show each job's,
 total, `gpuq history` has an ENERGY column, and `gpuq energy [--days N]` lists
 each day with the part jobs used.
 
+### Training curves
+
+gpuq shows the curves each job logs while it trains: loss, entropy, KL, return,
+learning rate, any scalar under any name. They are in the app under **Job details
+→ Training**, and on the command line with `gpuq metrics`. gpuq reads the job's
+own log files, with no TensorBoard install needed, and finds them like this:
+
+* **TensorBoard writers are found on their own.** The guard watches the
+  `EventFileWriter` of `tensorboard` and of `tensorboardX` and notes each event
+  file one opens inside a gpuq job. That covers `torch.utils.tensorboard.SummaryWriter`,
+  tensorboardX, and what is built on them: PyTorch Lightning's `TensorBoardLogger`,
+  the Hugging Face `Trainer` with `report_to="tensorboard"`, Stable-Baselines3's
+  `tensorboard_log`. Nothing to change in the script.
+* **TensorFlow and Keras** write their logs from native code, out of the guard's
+  sight. Name the folder: `gpuq run --tb logs -- python train.py` (or **TensorBoard
+  folder** in the app's New Job dialog). The event files in it and its subfolders
+  count if they were created from 60 s before the job started until it ended, so
+  older runs in the folder stay out; two jobs that log to one folder at the same
+  time see each other's files. When a job's files are in several folders, the folder
+  goes before each tag: `train/epoch_loss`, `validation/epoch_loss`.
+* **Numbers the script sends itself**, instead of TensorBoard or as well:
+
+  ```python
+  try:
+      from gpuq import metrics
+  except ImportError:  # gpuq not installed, or Python started with -I
+      metrics = None
+  ...
+  if metrics:
+      metrics.log(step, {"loss/entropy": entropy}, kl=kl, lr=lr)
+  ```
+
+  Names with a `/` go in the dict, plain ones as keywords. A value is anything
+  `float()` takes (numbers, numpy scalars, one-element tensors). Outside a gpuq job
+  `log()` does nothing (a program the guard queued is in its job from its first CUDA
+  use on), and it never raises into the program. Each process appends to a file of
+  its own, up to 128 MiB; past that, its values are dropped.
+
+A job's own processes never touch the queue database. What they record goes to
+files in `~/.local/state/gpuq/metrics/` (`%LOCALAPPDATA%\gpuq\metrics` on Windows):
+`JOB.sources` lists the files the job's curves are in, and `JOB.PID.jsonl` holds what
+`metrics.log()` sent. TensorBoard files aren't copied: gpuq reads them where the job
+wrote them, so moving or deleting a run's folder takes its curves with it. A new
+job starts with none of these files: any left under its number (by a queue whose
+`queue.db` was deleted) are removed when it is queued.
+
+In the app, a job with curves gets a **Training** section: one chart per tag
+against the training step, the raw values faint under the smoothed line, grouped by
+prefix (`loss/`, `episode/`) as TensorBoard groups them, with a filter by tag and a
+**Smoothing** slider (TensorBoard's; 0.6 to begin with). A running job's curves
+refresh every 5 s. On the command line, `gpuq metrics JOB` lists every tag:
+
+```console
+$ gpuq metrics 12
+job 12 ppo (done) · 1 TensorBoard file · step 200,015,872 · updated yesterday 16:21
+
+TAG                  POINTS  STEPS       LAST      MIN       MAX
+episode/return_mean  720     11.5M–200M  130.8     43.69     136
+loss/approx_kl       763     262k–200M   0.004704  0.003571  0.0438
+loss/entropy         763     262k–200M   1.373     1.298     3.356
+opt/lr               763     262k–200M   3.03e-5   3.03e-5   0.0003
+...
+```
+
+Tag patterns pick tags and draw each one's curve as a sparkline. A pattern with `*`,
+`?` or `[` is a glob over the whole tag; any other picks the tags that contain it,
+in any case. `--smooth W` applies TensorBoard's smoothing (0 to 0.999):
+
+```console
+$ gpuq metrics 12 'episode/return*' entropy approx_kl --smooth 0.6
+job 12 ppo (done) · 1 TensorBoard file · step 200,015,872 · updated yesterday 16:21
+
+TAG                  STEPS       LAST      MIN       MAX     CURVE (smoothed 0.6)
+episode/return_mean  11.5M–200M  130.8     43.69     136     ▁▃▅▇▇██▇▇▇██████▇▇▇▇▇▇▇▇▇▇▇▇▇▇
+loss/approx_kl       262k–200M   0.004704  0.003571  0.0438  ▅▆███▇▆▅▅▅▆▆▅▅▄▄▄▄▄▃▃▃▃▂▂▂▂▂▁▁
+loss/entropy         262k–200M   1.373     1.298     3.356   ▆██▅▄▅▅▅▅▅▅▅▄▄▃▃▃▃▂▂▂▂▂▁▁▁▁▁▁▁
+```
+
+`--json` is for scripts and Claude sessions: the job, its files and each tag's
+count, steps, last, min and max; with patterns, also the matching tags' points
+(`[step, value, wall_time]`; `--smooth` adds the smoothed value after `value`),
+evenly thinned to `--max-points` (500 by default, 0 for all). `gpuq metrics` exits
+with 1 if the patterns match no tag, and 2 if there is no such job.
+
+```console
+$ gpuq metrics 12 loss/entropy --json --max-points 3
+{
+  ...
+  "tags": {
+    "loss/entropy": {
+      "count": 763,
+      "first_step": 262144,
+      "last_step": 200015872,
+      "last": 1.372502088546753,
+      "min": 1.2984135150909424,
+      "max": 3.356086254119873,
+      "points": [
+        [262144, 2.36765193939209, 1796766806.896014],
+        [100139008, 1.9311261177062988, 1796767507.043212],
+        [200015872, 1.372502088546753, 1796768200.558941]
+      ]
+    }
+  }
+}
+```
+
+What it doesn't do:
+
+* Only scalars are read. Histograms, images, text and hparams are skipped.
+* PyTorch's `SummaryWriter` flushes its file every 2 minutes (`flush_secs=120`), so
+  a running job's curves can be up to that far behind. A smaller `flush_secs` or
+  `writer.flush()` brings them sooner.
+* The guard is loaded when Python starts: a program that was already running when
+  gpuq was updated to this version doesn't record its writers (its next run will).
+  Nor does Python started without the guard (`-I`, `-E`, `-S`, a scrubbed
+  `PYTHONPATH`); for those, give the folder with `--tb DIR`.
+* Weights & Biases, MLflow, CSV and other loggers aren't read. Log to TensorBoard as
+  well, or send the numbers with `metrics.log()`.
+
 ## Commands
 
 ```
@@ -229,12 +349,14 @@ gpuq profile [--extrapolate R/T] [--max-time 5m] [--log FILE] [--json] -- CMD
 gpuq run --vram 3.5G --util 60 --time 25m [--name N] [--priority P] [--hard-limit] [--log FILE] -- CMD
 gpuq run --from-profile N -- CMD
 gpuq run --now ... -- CMD             start right away, even next to running jobs
+gpuq run --tb DIR ... -- CMD          curves from the TensorBoard logs in DIR (TensorFlow, Keras)
 gpuq move ID top|bottom|up|down|N     change a waiting job's place (N as in the # column of status)
 gpuq move ID --before ID / --after ID
 gpuq start ID...                      start waiting jobs now, ahead of the queue
 gpuq pause                            running jobs finish; waiting jobs keep their place, none starts
 gpuq resume                           start the queue again (and restart jobs a shutdown left waiting)
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
+gpuq metrics JOB [TAG-PATTERN ...] [--smooth W] [--json] [--max-points N]   training curves
 gpuq energy [--days N] [--json]       GPU energy and its cost per day (energy_price, currency)
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, energy_price, ...
@@ -245,7 +367,9 @@ gpuq install / uninstall / doctor
 `--hard-limit` turns `--vram` into a torch allocator cap
 (`set_per_process_memory_fraction`), so an overrun OOMs that job instead of its
 neighbours. `--log FILE` sends the command's output to a file, which the app
-links from the job.
+links from the job. `--tb DIR` (more than once for several folders) names where the
+command writes TensorBoard logs that the guard can't see, mostly TensorFlow's and
+Keras's; see [Training curves](#training-curves).
 
 `gpuq start` and `--now` are for when you know better than the estimates, e.g.
 a small job that should not wait behind a long exclusive one. gpuq warns when the
@@ -398,9 +522,13 @@ processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`: serialization
 vs. sharing, the VRAM budget, the guard, slot reuse by children, cancellation,
 reordering, starting jobs ahead of the queue, reaping after SIGKILL, profiling,
 usage sampling, schema migration and the
-desktop entry. CI runs the suite on Python 3.9 and 3.13, and builds the `.deb`,
-`.rpm` and Arch package and test-installs each in a clean Debian, Ubuntu, Fedora
-and Arch container (`packaging/smoke-test.sh`). The system was also validated on a
+desktop entry. `test_curves.py` covers the training curves: the guard's writer hook,
+`metrics.log()`, `--tb` folders, the reader on event files written by the real torch
+`SummaryWriter` and in Keras's layout (`tests/data/tb`), the app's Training section,
+`gpuq metrics`, and whole runs from a job's program to `gpuq metrics --json`. CI
+runs the suite on Python 3.9 and 3.13, and builds the `.deb`, `.rpm` and Arch
+package and test-installs each in a clean Debian, Ubuntu, Fedora and Arch container
+(`packaging/smoke-test.sh`). The system was also validated on a
 real GPU with PyTorch 2.15 / CUDA 13.2.
 
 ## License

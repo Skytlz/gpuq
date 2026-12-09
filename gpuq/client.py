@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
-from . import config, procs
+from . import config, metrics, procs
 from .db import DB
 from .energy import day_of, day_start, hour_start, split_days, split_hours
 from .nvml import GpuSnapshot, get_probe
@@ -323,7 +323,10 @@ class Queue:
             at = max((i + 1 for i, r in enumerate(others) if r["priority"] >= priority), default=0)
             ids = [r["id"] for r in others]
             _renumber(c, ids[:at] + [jid] + ids[at:])
-            return jid
+        # A new job's curve files start empty. Ids are never reused within one queue.db, but
+        # files left by a queue whose queue.db was deleted would otherwise join this job.
+        metrics.forget(jid)
+        return jid
 
     # -------------------------------------------------------------- scheduling
     def _reap(self, c: sqlite3.Connection) -> List[int]:
