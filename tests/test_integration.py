@@ -92,6 +92,8 @@ class Base(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         try:
             return [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY id")]
+        except sqlite3.OperationalError:  # created but not initialized yet
+            return []
         finally:
             conn.close()
 
