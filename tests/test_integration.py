@@ -617,6 +617,10 @@ class PauseAndRestart(Base):
         code = "import os; print('cwd=' + os.getcwd()); print('env=' + os.environ.get('GPUQ_TEST_MARKER', ''))"
         self.gpuq("pause")
         p, jid = self.queue(name, code, cwd=folder, env=env)
+        spec = os.path.join(self.home, "jobs", "%d.json" % jid)  # saved just after the job row
+        deadline = time.time() + 10
+        while not os.path.exists(spec) and time.time() < deadline:
+            time.sleep(0.05)
         return p, jid, folder
 
     def _check_restarted_run(self, jid, folder):
@@ -1001,6 +1005,10 @@ class Energy(Base):
             c.execute("UPDATE jobs SET state='running', start_ts=? WHERE id=?", (time.time() - 600, jid))
         return jid, p.pid
 
+    @staticmethod
+    def next_tick():
+        time.sleep(0.05)  # a reading at the same instant as the last one counted waits for the next pass
+
     def energy(self, q, jid):
         return q.db.job(jid)["energy_j"] or 0.0
 
@@ -1015,15 +1023,18 @@ class Energy(Base):
             b, pb = self.running_job(q, "b")
             procs, util = {str(pa): 1000, str(pb): 1000}, {str(pa): 75, str(pb): 25}
             self.gpu(energy_mj=5_000_000 + 3_600_000, procs=procs, proc_util=util)  # 3600 J = 1 Wh
+            self.next_tick()
             q.schedule_pass()
             self.assertAlmostEqual(self.energy(q, a), 2700, delta=1)
             self.assertAlmostEqual(self.energy(q, b), 900, delta=1)
             self.gpu(energy_mj=1_000_000, procs=procs, proc_util=util)  # the driver restarted: so did the counter
+            self.next_tick()
             q.schedule_pass()
             self.assertAlmostEqual(self.energy(q, a), 2700 + 750, delta=1)
             with q.db.tx() as c:  # both end; the GPU keeps drawing power
                 c.execute("UPDATE jobs SET state='done', end_ts=? WHERE id IN (?, ?)", (time.time(), a, b))
             self.gpu(energy_mj=1_000_000 + 7_200_000)
+            self.next_tick()
             q.schedule_pass()
             en = q.energy_summary()
             q.db.close()
@@ -1043,10 +1054,12 @@ class Energy(Base):
             old.energy_mj = 8_000_000
             q.schedule_pass()  # ...another reads it later and counts first
             self.gpu(energy_mj=9_000_000 + 360_000)
+            self.next_tick()
             q.schedule_pass()
             with q.db.tx() as c:  # the first one's older reading then arrives: not a counter reset
                 client._account_energy(c, old, [], {})
             self.gpu(energy_mj=9_000_000 + 720_000)
+            self.next_tick()
             q.schedule_pass()
             self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
             q.db.close()
@@ -1057,22 +1070,27 @@ class Energy(Base):
         with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
             self.gpu(power_w=200)
             q = self.queue()
+            self.next_tick()
             q.schedule_pass()
             t0 = time.time()
             time.sleep(0.5)
+            self.next_tick()
             q.schedule_pass()
             got = q.energy_summary()["today"]["gpu_j"]
             self.assertGreater(got, 200 * 0.4)
             self.assertLess(got, 200 * (time.time() - t0 + 0.2))
             with q.db.tx() as c:  # nothing measured for two minutes: that span is unknown, not guessed
                 c.execute("UPDATE queue_state SET value=? WHERE key='energy_ts'", (repr(time.time() - 120),))
+            self.next_tick()
             q.schedule_pass()
             self.assertAlmostEqual(q.energy_summary()["today"]["gpu_j"], got, delta=0.01)
             q.db.close()
 
     def test_cli_shows_energy_and_cost(self):
         self.env["GPUQ_FAKE_GPU"] = json.dumps({"total_mb": 12288, "used_mb": 1536, "power_w": 200})
-        run = lambda *a: subprocess.run(GPUQ + list(a), env=self.env, capture_output=True, text=True, timeout=60)  # noqa: E731
+        env = dict(self.env, PYTHONIOENCODING="utf-8")
+        run = lambda *a: subprocess.run(GPUQ + list(a), env=env, capture_output=True, encoding="utf-8",  # noqa: E731
+                                        timeout=60)
         r = run("config", "energy_price=0.25", "currency=€")
         self.assertIn('"€"', r.stdout)
         r = run("run", "--name", "short", "--vram", "1G", "--util", "10", "--time", "10s", "--",
