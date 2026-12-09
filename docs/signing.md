@@ -62,7 +62,7 @@ Then:
    project and creates an organization for it on signpath.io.
 2. On signpath.io, in that organization:
    - add the predefined trusted build system **GitHub.com** and link it to the project;
-   - create the project with slug `gpu-queue`, linked to this repository;
+   - create the project with slug `gpuq`, linked to this repository;
    - add two artifact configurations, slugs `program` and `installer`, with the contents of
      `packaging/windows/signpath/program.xml` and `installer.xml`;
    - create the signing policy `release-signing` with the Foundation's certificate and manual
@@ -86,7 +86,7 @@ Add this to the README when SignPath Foundation has accepted the project:
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
-- Committers and reviewers: [members of this repository](https://github.com/Skytlz/gpu-queue/graphs/contributors)
+- Committers and reviewers: [members of this repository](https://github.com/Skytlz/gpuq/graphs/contributors)
 - Approvers: [Skytlz](https://github.com/Skytlz)
 
 Only gpuq's own programs and installer are signed. The Python runtime and the GTK libraries

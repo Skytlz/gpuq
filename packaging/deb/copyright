@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: gpuq
-Source: https://github.com/Skytlz/gpu-queue
+Source: https://github.com/Skytlz/gpuq
 
 Files: *
 Copyright: 2026 Skytlz

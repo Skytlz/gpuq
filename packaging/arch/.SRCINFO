@@ -1,8 +1,8 @@
 pkgbase = gpuq
 	pkgdesc = Queue that every CUDA program on a shared GPU goes through, with a GTK 4 monitor app
-	pkgver = 0.1.0rc2
+	pkgver = 0.1.0rc3
 	pkgrel = 1
-	url = https://github.com/Skytlz/gpu-queue
+	url = https://github.com/Skytlz/gpuq
 	install = gpuq.install
 	arch = any
 	license = MIT
@@ -11,7 +11,7 @@ pkgbase = gpuq
 	optdepends = gtk4: GPU Queue desktop app
 	optdepends = libadwaita: GPU Queue desktop app
 	optdepends = nvidia-utils: GPU telemetry through NVML
-	source = gpuq-0.1.0rc2.tar.gz::https://github.com/Skytlz/gpu-queue/archive/refs/tags/v0.1.0-rc2.tar.gz
+	source = gpuq-0.1.0rc3.tar.gz::https://github.com/Skytlz/gpuq/archive/refs/tags/v0.1.0-rc3.tar.gz
 	sha256sums = d9d5f4742d88b42cba4219e7673e08dd5614fbe83b71ee03fc32d5b20505b37c
 
 pkgname = gpuq

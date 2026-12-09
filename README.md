@@ -7,7 +7,7 @@
 **A queue that every CUDA program on a shared NVIDIA GPU goes through,<br>
 so jobs run side by side when they fit and wait their turn when they don't.**
 
-[![tests](https://github.com/Skytlz/gpu-queue/actions/workflows/tests.yml/badge.svg)](https://github.com/Skytlz/gpu-queue/actions/workflows/tests.yml)
+[![tests](https://github.com/Skytlz/gpuq/actions/workflows/tests.yml/badge.svg)](https://github.com/Skytlz/gpuq/actions/workflows/tests.yml)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white)
 ![Linux and Windows + NVIDIA](https://img.shields.io/badge/linux%20%7C%20windows-NVIDIA%20GPUs-76b900?logo=nvidia&logoColor=white)
 ![GTK 4 + libadwaita](https://img.shields.io/badge/app-GTK%204%20%2B%20libadwaita-4a86cf?logo=gnome&logoColor=white)
@@ -53,7 +53,7 @@ only when it fits.
 ## Quick start
 
 ```bash
-git clone https://github.com/Skytlz/gpu-queue.git && cd gpu-queue
+git clone https://github.com/Skytlz/gpuq.git && cd gpuq
 ./bin/gpuq install     # gpuq on PATH, the CUDA guard for shells and desktop apps, the app entry
 # open a new terminal, then
 gpuq doctor            # checks the guard, the queue database and GPU telemetry
@@ -255,7 +255,7 @@ exit. The capacity rules hold either way; only the order can drift until then.
 
 ### Packages
 
-[Releases](https://github.com/Skytlz/gpu-queue/releases) carry a `.deb` (Debian 13, Ubuntu
+[Releases](https://github.com/Skytlz/gpuq/releases) carry a `.deb` (Debian 13, Ubuntu
 24.04 and newer) and an `.rpm` (Fedora), and [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)
 builds an Arch package. Each installs gpuq under `/usr/lib/gpuq` with `gpuq` on `PATH`
 and the app in the app grid:

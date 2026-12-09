@@ -7,7 +7,7 @@ Depends: python3 (>= 3.9)
 Recommends: python3-gi, gir1.2-gtk-4.0 (>= 4.12), gir1.2-adw-1 (>= 1.5)
 Section: utils
 Priority: optional
-Homepage: https://github.com/Skytlz/gpu-queue
+Homepage: https://github.com/Skytlz/gpuq
 Description: queue that every CUDA program on a shared GPU goes through
  gpuq admits every CUDA Python program on a shared NVIDIA GPU through one
  queue that knows how much VRAM and compute each job needs, so jobs run side

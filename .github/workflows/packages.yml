@@ -76,7 +76,7 @@ jobs:
           mkdir /build
           cp packaging/arch/PKGBUILD packaging/arch/gpuq.install /build/
           eval "$(grep -E '^(pkgname|pkgver|_tag)=' packaging/arch/PKGBUILD)"
-          tar --exclude=./.git -czf "/build/$pkgname-$pkgver.tar.gz" --transform "s,^\.,gpu-queue-${_tag#v},S" .
+          tar --exclude=./.git -czf "/build/$pkgname-$pkgver.tar.gz" --transform "s,^\.,gpuq-${_tag#v},S" .
           sed -i "s/^sha256sums=.*/sha256sums=('SKIP')/" /build/PKGBUILD
           chown -R builder /build
           su builder -c 'cd /build && makepkg --noconfirm'

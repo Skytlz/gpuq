@@ -6,7 +6,7 @@ Version:        %{pkg_version}
 Release:        1%{?dist}
 Summary:        Queue that every CUDA program on a shared GPU goes through
 License:        MIT
-URL:            https://github.com/Skytlz/gpu-queue
+URL:            https://github.com/Skytlz/gpuq
 Source0:        gpuq-%{src_version}.tar.gz
 BuildArch:      noarch
 Requires:       python3 >= 3.9
