@@ -207,6 +207,8 @@ def cmd_gui(a, _cmd) -> int:
         gi.require_version("Gtk", "4.0")
         gi.require_version("Adw", "1")
     except (ImportError, ValueError):
+        if os.name == "nt":
+            raise SystemExit("gpuq gui needs PyGObject with GTK 4 and libadwaita; the Windows installer includes them")
         # Inside a venv without PyGObject: hand over to the system interpreter.
         sys_py = "/usr/bin/python3"
         if os.path.exists(sys_py) and os.path.realpath(sys.executable) != os.path.realpath(sys_py):
@@ -295,7 +297,44 @@ def system_install() -> bool:
     return REPO.startswith(("/usr/", "/opt/"))
 
 
+def _win_pythonpath(enable: bool) -> str:
+    """Windows: add pyhook to (or remove it from) the per-user PYTHONPATH in the registry."""
+    from . import winapi
+
+    current = winapi.get_user_env("PYTHONPATH") or ""
+    parts = [p for p in current.split(os.pathsep) if p and os.path.normcase(p) != os.path.normcase(PYHOOK)]
+    if enable:
+        parts.insert(0, PYHOOK)
+    new = os.pathsep.join(parts)
+    if new != current:
+        winapi.set_user_env("PYTHONPATH", new or None)
+    return new
+
+
+def smart_app_control() -> Optional[str]:
+    """Windows 11 Smart App Control: "on", "evaluation", "off", or None if unknown."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\CI\Policy") as k:
+            v = winreg.QueryValueEx(k, "VerifiedAndReputablePolicyState")[0]
+        return {0: "off", 1: "on", 2: "evaluation"}.get(v)
+    except OSError:
+        return None
+
+
 def cmd_install(a, _cmd) -> int:
+    if os.name == "nt":
+        if not a.no_shell:
+            _win_pythonpath(True)
+            print("updated  per-user PYTHONPATH (HKCU\\Environment), %s first" % PYHOOK)
+        config.ensure_home()
+        if not os.path.exists(config.config_path()):
+            config.save(config.load())
+        print("\nPrograms started from now on get the guard: open a new terminal, then run `gpuq doctor`.")
+        return 0
     link, bashrc, envd = _paths()
     system = system_install()
     if system:
@@ -331,6 +370,11 @@ def cmd_install(a, _cmd) -> int:
 
 
 def cmd_uninstall(a, _cmd) -> int:
+    if os.name == "nt":
+        _win_pythonpath(False)
+        print("cleaned  per-user PYTHONPATH (HKCU\\Environment)")
+        print("Queue state in %s was kept." % config.home())
+        return 0
     link, bashrc, envd = _paths()
     if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(BIN):
         os.unlink(link)
@@ -363,9 +407,19 @@ def cmd_doctor(a, _cmd) -> int:
     from .nvml import get_probe
 
     print("gpuq %s  (repo %s)" % (__version__, REPO))
-    snap = get_probe(int(config.load().get("device_index", 0))).snapshot()
+    probe = get_probe(int(config.load().get("device_index", 0)))
+    snap = probe.snapshot()
     check(snap.source in ("nvml", "nvidia-smi", "fake"), "GPU probe: %s via %s, %s total" % (snap.name, snap.source, fmt_mb(snap.total_mb)),
-          "GPU probe unavailable: %s" % get_probe().error)
+          "GPU probe unavailable: %s" % probe.error)
+    nv = getattr(probe, "_nvml", None)
+    if os.name == "nt" and nv is not None:
+        check(nv.win_mem is not None and nv.win_mem_error is None,
+              "VRAM per process: GPU performance counters (adapter %s)" % (nv.win_mem.luid if nv.win_mem else "-"),
+              "VRAM per process unavailable: %s" % nv.win_mem_error)
+    sac = smart_app_control()
+    if sac in ("on", "evaluation"):
+        print("  note  Smart App Control is %s: Windows blocks unsigned DLLs, which can stop PyTorch or other CUDA\n"
+              "        libraries from loading (WinError 4551). That is Windows' decision, not gpuq's." % sac)
     try:
         Queue().status()
         check(True, "queue db: %s" % config.db_path(), "")
@@ -375,7 +429,8 @@ def cmd_doctor(a, _cmd) -> int:
     pp = os.environ.get("PYTHONPATH", "").split(os.pathsep)
     check(PYHOOK in pp, "PYTHONPATH contains %s" % PYHOOK, "PYTHONPATH lacks %s in this shell (open a new shell after `gpuq install`)" % PYHOOK)
     probe_code = "import sys; import gpuq.guard as g; print(g._INSTALLED, sys.modules['sitecustomize'].__file__)"
-    pythons = [p for p in dict.fromkeys(a.python or ["python3", "python"]) if shutil.which(p) or os.path.exists(p)]
+    default = ["python", "py"] if os.name == "nt" else ["python3", "python"]
+    pythons = [p for p in dict.fromkeys(a.python or default) if shutil.which(p) or os.path.exists(p)]
     env = dict(os.environ)
     if PYHOOK not in pp:
         env["PYTHONPATH"] = os.pathsep.join([PYHOOK] + [p for p in pp if p])

@@ -22,8 +22,98 @@ from .client import SAMPLE_EVERY_S, Queue, log
 from .nvml import Probe
 from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
 
+IS_WIN = os.name == "nt"
+if IS_WIN:
+    from . import winapi
+
 
 # ----------------------------------------------------------------- helpers
+
+
+def _stop_signals() -> List[int]:
+    """Signals that mean "stop" to the wrapper: SIGINT/SIGTERM/SIGHUP, or on Windows
+    Ctrl+C and Ctrl+Break (SIGTERM is never delivered there)."""
+    if IS_WIN:
+        return [signal.SIGINT, signal.SIGBREAK]
+    return [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
+
+
+class _Child:
+    """The job's command, started so that gpuq can stop its whole process tree.
+
+    Linux: dies with the wrapper (PR_SET_PDEATHSIG); ``new_session`` gives it its own
+    process group. Windows: started suspended in a new process group, placed in a Job
+    Object that dies with the wrapper, then resumed; stopped with Ctrl+Break (which the
+    guard turns into KeyboardInterrupt) and, if need be, by terminating the Job Object.
+    """
+
+    def __init__(self, cmd: List[str], env: dict, out, new_session: bool = False):
+        self.new_session, self.job = new_session, None
+        kw = dict(env=env, stdout=out, stderr=subprocess.STDOUT if out else None)
+        if IS_WIN:
+            env["GPUQ_BREAK_INTERRUPT"] = "1"
+            self.job = winapi.Job()
+            self.proc = subprocess.Popen(
+                cmd, creationflags=winapi.CREATE_SUSPENDED | winapi.CREATE_NEW_PROCESS_GROUP, **kw)
+            try:
+                self.job.assign(self.proc.pid)
+            except OSError as e:
+                log("warning: no Job Object for the command (%s); processes it starts may outlive gpuq" % e)
+            if winapi.resume(self.proc.pid) == 0:
+                self.proc.kill()
+                raise OSError("could not resume the suspended process")
+            self.can_break = winapi.has_console()
+        else:
+            self.proc = subprocess.Popen(cmd, start_new_session=new_session, preexec_fn=_pdeathsig, **kw)
+        self.pid = self.proc.pid
+
+    def send(self, sig: int) -> None:
+        """POSIX: a signal to the command (its whole group if it has its own session)."""
+        try:
+            if self.new_session:
+                os.killpg(self.pid, sig)
+            else:
+                self.proc.send_signal(sig)
+        except OSError:
+            pass
+
+    def interrupt(self) -> None:
+        """The Ctrl+C equivalent: lets the program save and exit."""
+        if not IS_WIN:
+            self.send(signal.SIGINT)
+        elif not (self.can_break and winapi.send_break(self.pid)):
+            self.kill()  # no console to deliver Ctrl+Break through
+
+    def kill(self) -> None:
+        if not IS_WIN:
+            self.send(signal.SIGKILL)
+        elif not (self.job and self.job.terminate(1)):
+            self.proc.kill()
+
+    def close(self) -> None:
+        if self.job is not None:
+            self.job.close()  # anything the command left running dies with the job
+            self.job = None
+
+
+class _Escalation:
+    """Stop a child step by step: [(seconds after start, action), ...]."""
+
+    def __init__(self, steps):
+        self.steps, self.t0 = list(steps), None
+
+    @property
+    def started(self) -> bool:
+        return self.t0 is not None
+
+    def start(self) -> None:
+        if self.t0 is None:
+            self.t0 = time.time()
+            self.tick()
+
+    def tick(self) -> None:
+        while self.t0 is not None and self.steps and time.time() - self.t0 >= self.steps[0][0]:
+            self.steps.pop(0)[1]()
 
 
 def _pdeathsig() -> None:
@@ -133,7 +223,7 @@ def _wait_for_slot(q: Queue, jid: int, timeout: Optional[float]) -> str:
     def raise_interrupt(sig, _frame):
         raise _Interrupted(sig)
 
-    old = {s: signal.signal(s, raise_interrupt) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    old = {s: signal.signal(s, raise_interrupt) for s in _stop_signals()}
     t0 = time.time()
     try:
         def on_wait(pos, nrun, waited):
@@ -161,7 +251,7 @@ def _quiet_pass(q: Queue) -> None:
 
 
 def _exit_status(rc: int) -> int:
-    return rc if rc >= 0 else 128 - rc
+    return rc if rc >= 0 else 128 - rc  # POSIX: killed by signal N -> 128+N, like a shell
 
 
 # ---------------------------------------------------------------------- run
@@ -227,31 +317,40 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
     t0 = time.time()
     out = _open_log(log_file)
     try:
-        proc = subprocess.Popen(cmd, env=env, preexec_fn=_pdeathsig, stdout=out,
-                                stderr=subprocess.STDOUT if out else None)
+        child = _Child(cmd, env, out)
     except OSError as e:
         log("could not start %r: %s" % (cmd[0], e))
         q.finish(jid, exit_code=127)
         return 127
-    q.set_child(jid, proc.pid)
+    q.set_child(jid, child.pid)
 
-    def forward(sig, _frame):
-        try:
-            proc.send_signal(sig)
-        except OSError:
-            pass
+    if IS_WIN:
+        # The command has its own process group, so Ctrl+C in the terminal reaches only
+        # this wrapper: pass it on as Ctrl+Break.
+        for s in _stop_signals():
+            signal.signal(s, lambda _s, _f: child.interrupt())
+    else:
+        def forward(sig, _frame):
+            child.send(sig)
 
-    # Ctrl-C from a terminal already reaches the child (same process group).
-    signal.signal(signal.SIGINT, (lambda s, f: None) if _tty_foreground() else forward)
-    signal.signal(signal.SIGTERM, forward)
-    signal.signal(signal.SIGHUP, forward)
+        # Ctrl-C from a terminal already reaches the child (same process group).
+        signal.signal(signal.SIGINT, (lambda s, f: None) if _tty_foreground() else forward)
+        signal.signal(signal.SIGTERM, forward)
+        signal.signal(signal.SIGHUP, forward)
 
+    # Windows: `gpuq cancel` cannot signal this process, so it records a request we poll.
+    stopping = _Escalation([(0, child.interrupt), (15, child.kill)])
     while True:
         try:
-            rc = proc.wait(timeout=SAMPLE_EVERY_S)
+            rc = child.proc.wait(timeout=SAMPLE_EVERY_S)
             break
         except subprocess.TimeoutExpired:
             _quiet_pass(q)  # records this job's usage sample; admits others promptly
+            if IS_WIN and not stopping.started and q.cancel_requested(jid):
+                log("job %d: cancel requested; stopping it (Ctrl+Break, then terminate after 15s)" % jid)
+                stopping.start()
+            stopping.tick()
+    child.close()
     elapsed = time.time() - t0
     if out is not None:
         out.close()
@@ -350,47 +449,52 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
     env.update(GPUQ_JOB_ID=str(jid), GPUQ_PROFILE_OUT=outdir)
     t0 = time.time()
     out = _open_log(log_file)
-    proc = subprocess.Popen(cmd, env=env, start_new_session=True, preexec_fn=_pdeathsig, stdout=out,
-                            stderr=subprocess.STDOUT if out else None)
+    child = _Child(cmd, env, out, new_session=True)
+    proc = child.proc
     q.set_child(jid, proc.pid)
 
     def forward(sig, _frame):
         res.interrupted = True
-        try:
-            os.killpg(proc.pid, sig)
-        except OSError:
-            pass
+        if IS_WIN:
+            child.interrupt()
+        else:
+            child.send(sig)
 
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for s in _stop_signals():
         signal.signal(s, forward)
 
     sampler = _Sampler(q.probe, lambda: {proc.pid}, interval=interval)
     sampler.start()
     stop_ts: Optional[float] = None
-    escalation = [(0, signal.SIGINT), (15, signal.SIGTERM), (30, signal.SIGKILL)]
+    if IS_WIN:
+        stopping = _Escalation([(0, child.interrupt), (15, child.interrupt), (30, child.kill)])
+    else:
+        stopping = _Escalation([(0, lambda: child.send(signal.SIGINT)), (15, lambda: child.send(signal.SIGTERM)),
+                                (30, lambda: child.send(signal.SIGKILL))])
     last_pass = t0
     while proc.poll() is None:
         now = time.time()
         if now - last_pass >= SAMPLE_EVERY_S:
             _quiet_pass(q)
             last_pass = now
-        if max_time and now - t0 > max_time:
-            if stop_ts is None:
+            if IS_WIN and stop_ts is None and q.cancel_requested(jid):
                 stop_ts = now
-                res.truncated = True
-                log("profile reached --max-time %s; stopping the process" % fmt_dur(max_time))
-            while escalation and now - stop_ts >= escalation[0][0]:
-                _, sig = escalation.pop(0)
-                try:
-                    os.killpg(proc.pid, sig)
-                except OSError:
-                    pass
+                res.interrupted = True
+                log("profile job %d: cancel requested; stopping the process" % jid)
+                stopping.start()
+        if max_time and now - t0 > max_time and stop_ts is None:
+            stop_ts = now
+            res.truncated = True
+            log("profile reached --max-time %s; stopping the process" % fmt_dur(max_time))
+            stopping.start()
+        stopping.tick()
         time.sleep(0.1)
     end = stop_ts or time.time()
+    child.close()
     if out is not None:
         out.close()
     sampler.stop()
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for s in _stop_signals():
         signal.signal(s, signal.SIG_DFL)
 
     res.exit_code = proc.returncode

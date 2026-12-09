@@ -19,6 +19,31 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GPUQ = [sys.executable, os.path.join(ROOT, "bin", "gpuq")]
 PYHOOK = os.path.join(ROOT, "pyhook")
+WINDOWS = os.name == "nt"
+sys.path.insert(0, ROOT)
+
+# Windows: Ctrl+Break needs a console shared with its target. A helper in its own hidden
+# console starts the command in a new process group, breaks it after WAIT seconds and
+# reports. (`gpuq run` from the app gets a hidden console the same way.)
+BREAK_HELPER = textwrap.dedent(
+    """
+    import json, os, signal, subprocess, sys, time
+    p = subprocess.Popen(sys.argv[1:], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(float(os.environ["BREAK_AFTER"]))
+    os.kill(p.pid, signal.CTRL_BREAK_EVENT)
+    out, err = p.communicate(timeout=60)
+    print(json.dumps({"rc": p.returncode, "out": out, "err": err}))
+    """
+)
+
+
+def process_alive(pid):
+    if WINDOWS:
+        from gpuq import procs
+
+        return procs.is_alive(pid)
+    return os.path.exists("/proc/%d" % pid) and open("/proc/%d/stat" % pid).read().split()[2] != "Z"
 
 FAKE_TORCH_INIT = "from . import cuda\n"
 FAKE_TORCH_CUDA = textwrap.dedent(
@@ -142,11 +167,10 @@ class RunWrapper(Base):
                 break
             time.sleep(0.1)
         child = js[0]["child_pid"]
-        p.send_signal(signal.SIGKILL)
+        p.kill()  # SIGKILL / TerminateProcess
         p.communicate()
         time.sleep(0.5)
-        self.assertFalse(os.path.exists("/proc/%d" % child) and open("/proc/%d/stat" % child).read().split()[2] != "Z",
-                         "child should die with its wrapper (PR_SET_PDEATHSIG)")
+        self.assertFalse(process_alive(child), "child should die with its wrapper (PR_SET_PDEATHSIG / Job Object)")
         subprocess.run(GPUQ + ["status"], env=self.env, check=True, capture_output=True)  # runs a reaping pass
         self.assertEqual(self.jobs()[0]["state"], "lost")
 
@@ -196,10 +220,17 @@ class Guard(Base):
     def test_waiting_guard_process_can_be_interrupted(self):
         holder = self.spawn(GPUQ + ["run", "--exclusive", "--", sys.executable, "-c", "import time; time.sleep(5)"])
         time.sleep(0.6)
-        p = self.spawn([sys.executable, "-c", self.SCRIPT % 0])
-        time.sleep(1.0)
-        p.send_signal(signal.SIGINT)
-        rc, out, _ = self.wait_all([p])[0]
+        if WINDOWS:  # Ctrl+Break while waiting
+            r = subprocess.run([sys.executable, "-c", BREAK_HELPER, sys.executable, "-c", self.SCRIPT % 0],
+                               env=dict(self.env, BREAK_AFTER="1.5"), capture_output=True, text=True, timeout=90,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            res = json.loads(r.stdout.strip().splitlines()[-1])
+            rc, out = res["rc"], res["out"]
+        else:
+            p = self.spawn([sys.executable, "-c", self.SCRIPT % 0])
+            time.sleep(1.0)
+            p.send_signal(signal.SIGINT)
+            rc, out, _ = self.wait_all([p])[0]
         self.assertNotEqual(rc, 0)
         self.assertNotIn("cuda-ok", out)
         guard_jobs = [j for j in self.jobs() if j["source"] == "guard"]
@@ -266,7 +297,7 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
         conn.execute("SELECT * FROM job_samples").fetchall()
         conn.close()
 
@@ -291,8 +322,27 @@ class Paths(Base):
         r = subprocess.run([sys.executable, "-c", "import gpuq, gpuq.cli as c; print(gpuq.__file__); print(c.PYHOOK)"],
                            env=self.env, capture_output=True, text=True, check=True)
         imported_from, pyhook = r.stdout.split()
-        self.assertIn(os.path.join("pyhook", "gpuq"), imported_from)  # the scenario under test
+        if os.path.isdir(os.path.join(PYHOOK, "gpuq")):
+            self.assertIn(os.path.join("pyhook", "gpuq"), imported_from)  # the scenario under test
+        else:  # a checkout without symlinks (Windows): sitecustomize loads ../gpuq itself
+            self.assertEqual(os.path.dirname(imported_from), os.path.join(ROOT, "gpuq"))
         self.assertEqual(pyhook, PYHOOK)
+
+    def test_guard_loads_without_the_pyhook_symlink(self):
+        # Windows checkouts usually have no symlinks: pyhook/gpuq is missing or a plain file.
+        tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(tree, "pyhook"))
+        shutil.copy(os.path.join(PYHOOK, "sitecustomize.py"), os.path.join(tree, "pyhook"))
+        with open(os.path.join(tree, "pyhook", "gpuq"), "w") as f:
+            f.write("../gpuq")  # what git writes for a symlink when symlinks are off
+        shutil.copytree(os.path.join(ROOT, "gpuq"), os.path.join(tree, "gpuq"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        env = dict(self.env, PYTHONPATH=os.path.join(tree, "pyhook"))
+        r = subprocess.run([sys.executable, "-c", "import gpuq, gpuq.guard as g; print(g._INSTALLED, gpuq.__file__)"],
+                           env=env, capture_output=True, text=True, check=True)
+        installed, path = r.stdout.split()
+        self.assertEqual(installed, "True")
+        self.assertEqual(os.path.dirname(path), os.path.join(tree, "gpuq"))
 
 
 class Profile(Base):
@@ -318,10 +368,8 @@ class Profile(Base):
         self.assertLess(res["duration_s"], 5)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
-
+@unittest.skipIf(WINDOWS, "Linux desktop entry")
 class Desktop(Base):
     def test_install_and_uninstall_desktop_entry(self):
         # Everything under a throwaway HOME: never the real ~/.local or ~/.bashrc.
@@ -346,6 +394,89 @@ class Desktop(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(os.path.exists(entry))
         self.assertFalse(os.path.exists(icon))
+
+
+@unittest.skipUnless(WINDOWS, "Windows")
+class WindowsInstall(Base):
+    def test_install_sets_and_uninstall_removes_user_pythonpath(self):
+        import uuid
+        import winreg
+
+        key = "Software\\gpuq-test-%s\\Environment" % uuid.uuid4().hex[:8]  # never the real environment
+        env = dict(self.env, GPUQ_ENV_KEY=key)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
+            winreg.SetValueEx(k, "PYTHONPATH", 0, winreg.REG_SZ, r"C:\existing")
+        try:
+            r = subprocess.run(GPUQ + ["install"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                self.assertEqual(winreg.QueryValueEx(k, "PYTHONPATH")[0], PYHOOK + os.pathsep + r"C:\existing")
+            subprocess.run(GPUQ + ["install"], env=env, capture_output=True, check=True)  # idempotent
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                self.assertEqual(winreg.QueryValueEx(k, "PYTHONPATH")[0], PYHOOK + os.pathsep + r"C:\existing")
+            r = subprocess.run(GPUQ + ["uninstall"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                self.assertEqual(winreg.QueryValueEx(k, "PYTHONPATH")[0], r"C:\existing")
+        finally:
+            parent = key.rsplit("\\", 1)[0]
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, parent)
+
+
+@unittest.skipUnless(WINDOWS, "Windows")
+class WindowsStop(Base):
+    CHILD = ("import sys, time\n"
+             "try:\n"
+             "    time.sleep(60)\n"
+             "except KeyboardInterrupt:\n"
+             "    print('saved', flush=True)\n"
+             "    sys.exit(5)\n")
+
+    def _running_job(self):
+        for _ in range(100):
+            js = self.jobs() if os.path.exists(os.path.join(self.home, "queue.db")) else []
+            if js and js[0]["child_pid"]:
+                return js[0]
+            time.sleep(0.1)
+        self.fail("job never started")
+
+    def test_cancel_stops_a_run_job_gracefully(self):
+        log = os.path.join(self.tmp, "job.log")
+        # A hidden console, as the app gives it: Ctrl+Break needs one.
+        p = self.spawn(GPUQ + ["run", "--log", log, "--vram", "1G", "--util", "10", "--", sys.executable, "-c",
+                               self.CHILD], creationflags=subprocess.CREATE_NO_WINDOW)
+        job = self._running_job()
+        time.sleep(1.0)  # let the child install its handler
+        r = subprocess.run(GPUQ + ["cancel", str(job["id"])], env=self.env, capture_output=True, text=True)
+        self.assertIn("stop", r.stdout + r.stderr)
+        rc, _, err = self.wait_all([p], timeout=60)[0]
+        self.assertEqual(rc, 5, err)  # KeyboardInterrupt reached the program: it saved and exited
+        with open(log) as f:
+            self.assertIn("saved", f.read())
+        self.assertFalse(process_alive(job["child_pid"]))
+
+    def test_ctrl_break_to_gpuq_run_is_passed_on(self):
+        r = subprocess.run([sys.executable, "-c", BREAK_HELPER] + GPUQ + ["run", "--vram", "1G", "--util", "10", "--",
+                                                                        sys.executable, "-c", self.CHILD],
+                           env=dict(self.env, BREAK_AFTER="3"), capture_output=True, text=True, timeout=90,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["rc"], 5, res)
+        self.assertIn("saved", res["out"])
+
+    def test_job_object_kills_grandchildren_when_gpuq_dies(self):
+        code = ("import subprocess, sys, time\n"
+                "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "print(g.pid, flush=True)\n"
+                "time.sleep(60)\n")
+        p = self.spawn(GPUQ + ["run", "--vram", "1G", "--util", "10", "--", sys.executable, "-c", code])
+        grandchild = int(p.stdout.readline())
+        self.assertTrue(process_alive(grandchild))
+        p.kill()
+        p.communicate()
+        time.sleep(1.0)
+        self.assertFalse(process_alive(grandchild))
 
 
 class GuiHelpers(unittest.TestCase):
@@ -377,3 +508,7 @@ class GuiHelpers(unittest.TestCase):
         self.assertEqual(w.dur(72), "1 min 12 s")
         self.assertEqual(w.dur(1680), "28 min")
         self.assertEqual(w.gb(None), "—")
+
+
+if __name__ == "__main__":
+    unittest.main()

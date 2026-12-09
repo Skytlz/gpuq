@@ -1,0 +1,71 @@
+# Windows port: findings and design
+
+Work in progress on the `windows-port` branch. Goal: a signed Windows installer
+with the CLI, the guard and the GPU Queue app (GTK 4 / libadwaita).
+
+## What the hardware probe found
+
+`tools/win_probe.py` on an RTX 5050 Laptop GPU (Windows 11 build 26300, driver
+573.01, WDDM, hybrid with an Intel iGPU), plus GitHub's Windows runners for
+everything that needs no GPU:
+
+| Question | Answer |
+|---|---|
+| NVML per-process VRAM | `n/a` for every process (WDDM; documented in `nvml.h`) |
+| PDH `\GPU Process Memory(*)\Dedicated Usage` | tracks a CUDA process exactly: 81 MB context + allocations, 0 MB error at 640 / 1280 / 1920 MB |
+| PDH `\GPU Engine(*)\Utilization Percentage` | 0 % on every engine of the CUDA process while NVML showed 75-99 % SM: unusable for CUDA |
+| NVML `nvmlDeviceGetProcessUtilization` | works under WDDM (SM % per process) |
+| NVML device memory | v1 `used` = sum of PDH dedicated + v2 `reserved` (329 MB here) |
+| `cuMemGetInfo` | reports ~764 MB more in use than NVML (WDDM budget accounting) |
+| Which adapter is the NVIDIA one | DXGI adapter LUID (vendor 0x10DE) = the LUID in the counter instance names |
+| Job Objects | kill-on-close and TerminateJobObject end the whole tree, grandchildren included |
+| Ctrl+Break to a process group | reaches Python as `KeyboardInterrupt` with a SIGBREAK handler, also through a venv's `python.exe` redirector and the `py` launcher; needs a console (a hidden one is fine) |
+| Command line / start time / parent of another process | NtQueryInformationProcess(ProcessCommandLineInformation), GetProcessTimes, Toolhelp32: all work |
+| Limited queries | 118 of 205 processes (system services) refuse even PROCESS_QUERY_LIMITED_INFORMATION for a normal user |
+| SQLite WAL, `msvcrt.locking` | work |
+| sitecustomize via PYTHONPATH | loads in every Python tested, 3.9 to 3.15, including the new Python install manager |
+
+**Smart App Control** (on by default on many new Windows 11 PCs, on on the test
+laptop) blocks unsigned code. It blocked pip's `torch.dll` (WinError 4551) and an
+unsigned standalone Python (0xC0E90002). Signed python.org Python, `nvcuda.dll`,
+`nvml.dll` and plain `.py` files (including `sitecustomize.py`) run fine. Consequences:
+- Every PE file gpuq ships (the executables, and the GTK, PyGObject and Python DLLs
+  and `.pyd` files in the bundle) must be signed. SignPath has to sign the whole tree,
+  not just the installer.
+- `gpuq doctor` reports when Smart App Control is on, because it can stop a user's
+  CUDA stack from loading before gpuq is involved at all.
+- On the test laptop, PyTorch can't run unless the user turns Smart App Control off,
+  which is their call. Hardware tests use the CUDA driver API from signed Python instead.
+
+## Design
+
+**GPU telemetry** (`gpuq/nvml.py`, `gpuq/winapi.py`)
+- Device totals, utilization, temperature, power, clocks: NVML (`nvml.dll`), as on Linux.
+- Per-process VRAM: PDH `GPU Process Memory(*)\Dedicated Usage` on the NVIDIA adapter's LUID.
+- Per-process utilization: NVML, as on Linux.
+- Which processes are on the GPU: PDH instances with dedicated memory on the NVIDIA LUID, plus NVML's compute/graphics lists (which also give the kind).
+- The NVIDIA LUID comes from DXGI. With several NVIDIA adapters, match on PCI device id, then on order.
+
+**Processes** (`gpuq/procs.py` dispatches to `gpuq/winapi.py`)
+- Liveness compares creation times, so a reused PID never passes. If a process can't be opened and a start time was recorded, it is treated as gone: gpuq's own jobs can always be opened.
+- Ancestry walks Toolhelp parent IDs. Windows doesn't reparent orphans, so the walk stops at a "parent" that started after its child (a reused PID).
+
+**Running jobs** (`gpuq/runner.py`)
+- `gpuq run` starts the command suspended in a new process group, puts it in a Job Object (kill-on-close: if gpuq dies, the job dies), then resumes it. This uses documented calls only: OpenProcess, a Toolhelp thread snapshot and ResumeThread.
+- To stop a job, gpuq sends Ctrl+Break, then terminates the Job Object after 15 s (30 s for profiles).
+- The runner sets `GPUQ_BREAK_INTERRUPT=1`. The guard then maps SIGBREAK to `KeyboardInterrupt`, so a training script's save-on-interrupt code runs.
+- `gpuq cancel` (or the app) records a cancel request in the database. The job's `gpuq run` checks for it and stops the job as above. A job queued by the guard alone (no wrapper) is terminated, like SIGTERM on Linux.
+- A process waiting in the queue can be interrupted with Ctrl+C or Ctrl+Break.
+
+**Guard install**: `gpuq install` prepends the pyhook folder to the per-user `PYTHONPATH` in `HKCU\Environment`, then broadcasts `WM_SETTINGCHANGE`. `gpuq uninstall` removes it again. MSIX can't do this: it redirects registry writes.
+
+**Guard package lookup**: `pyhook/gpuq` is a symlink, and Windows checkouts usually lack symlinks. `sitecustomize.py` then loads the package from `../gpuq` directly.
+
+**State**: `%LOCALAPPDATA%\gpuq` (or `GPUQ_HOME`).
+
+## Plan
+
+1. Platform layer and process control (this branch): the above, with the test suite passing on Windows CI.
+2. Hardware test on the laptop (the Windows Claude session): real CUDA jobs through `gpuq run`, the guard, cancel, and the counters' cost per snapshot.
+3. GUI on Windows: GTK 4 + libadwaita via gvsbuild (MSYS2 as fallback), Windows wording on the Policy page, detached job launch.
+4. Build: PyInstaller (one folder: `gpuq.exe` + `gpuq-gui.exe`) with the plain-source `gpuq` package and `pyhook` next to it, an Inno Setup per-user installer, SignPath signing, CI, release assets.

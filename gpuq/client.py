@@ -264,12 +264,21 @@ class Queue:
             if row["state"] != "running":
                 return "already %s" % row["state"]
             target = row["child_pid"] if row["child_pid"] and procs.is_alive(row["child_pid"], row["child_start"]) else row["pid"]
+            if os.name == "nt" and row["source"] in ("run", "profile") and procs.is_alive(row["pid"], row["pid_start"]):
+                # No signals on Windows: the job's gpuq run polls this and stops the job
+                # gracefully (Ctrl+Break, then terminating it after a grace period).
+                c.execute("UPDATE jobs SET note=?, cancel_ts=? WHERE id=?", (reason, time.time(), job_id))
+                return "asked job %d's gpuq (pid %d) to stop it" % (job_id, row["pid"])
             c.execute("UPDATE jobs SET note=? WHERE id=?", (reason, job_id))
         try:
-            os.kill(target, signal.SIGTERM)
-            return "sent SIGTERM to pid %d" % target
+            os.kill(target, signal.SIGTERM)  # Windows: TerminateProcess
+            return ("terminated pid %d" if os.name == "nt" else "sent SIGTERM to pid %d") % target
         except OSError as e:
             return "could not signal pid %d: %s" % (target, e)
+
+    def cancel_requested(self, job_id: int) -> bool:
+        row = self.db.conn.execute("SELECT cancel_ts FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return bool(row and row["cancel_ts"])
 
     def holder_for(self, pid: int) -> Optional[sqlite3.Row]:
         """The running job whose process tree contains ``pid`` (nested call / child)."""

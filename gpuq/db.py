@@ -7,9 +7,9 @@ transactions, so passes are serialized and all clients agree on the queue.
 
 from __future__ import annotations
 
-import fcntl
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     start_ts      REAL,
     end_ts        REAL,
     pid           INTEGER,          -- owner process (wrapper or guarded process)
-    pid_start     INTEGER,          -- /proc starttime, guards against PID reuse
+    pid_start     INTEGER,          -- process start time (/proc starttime, Windows creation time): PID reuse guard
     child_pid     INTEGER,
     child_start   INTEGER,
     exit_code     INTEGER,
@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     torch_peak_mb INTEGER,          -- torch.cuda.max_memory_reserved() at exit
     claude        INTEGER NOT NULL DEFAULT 0,  -- submitted from a Claude Code session
     note          TEXT,
-    log_path      TEXT              -- where `--log` sent the job's output
+    log_path      TEXT,             -- where `--log` sent the job's output
+    cancel_ts     REAL              -- cancel requested for a running job (Windows: its gpuq run stops it)
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 
@@ -82,7 +83,40 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 """
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+
+def _lock(f) -> None:
+    """Exclusive lock on an open file (blocking), on Linux and Windows."""
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        deadline = time.time() + 60
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.05)
+    else:
+        import fcntl
+
+        fcntl.flock(f, fcntl.LOCK_EX)
+
+
+def _unlock(f) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class DB:
@@ -102,24 +136,26 @@ class DB:
         # Switching to WAL / creating tables can fail fast with SQLITE_BUSY (no busy
         # handler) when several processes create the DB at once, so serialize on a lock file.
         with open(self.path + ".init.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _lock(lock)
             try:
                 if self.conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
                     return
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.executescript(SCHEMA)
                 # Idempotent: CREATE IF NOT EXISTS above adds missing tables (job_samples, v3);
-                # missing columns are added here (jobs.log_path, v2).
+                # missing columns are added here (jobs.log_path, v2; jobs.cancel_ts, v4).
                 cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
                 if "log_path" not in cols:
                     self.conn.execute("ALTER TABLE jobs ADD COLUMN log_path TEXT")
+                if "cancel_ts" not in cols:
+                    self.conn.execute("ALTER TABLE jobs ADD COLUMN cancel_ts REAL")
                 self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 try:
                     os.chmod(self.path, 0o600)
                 except OSError:
                     pass
             finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                _unlock(lock)
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:

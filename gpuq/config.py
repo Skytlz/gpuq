@@ -1,6 +1,6 @@
 """Locations and scheduling policy.
 
-All state lives in ``$GPUQ_HOME`` (default ``~/.local/state/gpuq``):
+All state lives in ``$GPUQ_HOME`` (default ``~/.local/state/gpuq``; Windows ``%LOCALAPPDATA%\\gpuq``):
 ``queue.db`` (SQLite, WAL) and ``config.json`` (policy overrides).
 """
 
@@ -35,7 +35,10 @@ def home() -> str:
     explicit = os.environ.get("GPUQ_HOME")
     if explicit:
         return explicit
-    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     return os.path.join(base, "gpuq")
 
 

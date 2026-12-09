@@ -2,7 +2,8 @@
 
 Order of preference:
   1. ``GPUQ_FAKE_GPU`` env (JSON) - deterministic values for tests.
-  2. libnvidia-ml.so.1 via ctypes.
+  2. NVML via ctypes (libnvidia-ml.so.1; nvml.dll on Windows, where per-process VRAM
+     comes from the GPU performance counters because WDDM hides it from NVML).
   3. ``nvidia-smi`` CSV queries.
   4. "none": an empty snapshot (the scheduler then serializes all jobs).
 """
@@ -10,6 +11,7 @@ Order of preference:
 from __future__ import annotations
 
 import ctypes
+import glob
 import json
 import os
 import shutil
@@ -88,13 +90,42 @@ class _ProcUtilSample(ctypes.Structure):  # nvmlProcessUtilizationSample_t
     ]
 
 
+class _PciInfo(ctypes.Structure):  # nvmlPciInfo_t (v3 API)
+    _fields_ = [
+        ("busIdLegacy", ctypes.c_char * 16),
+        ("domain", ctypes.c_uint),
+        ("bus", ctypes.c_uint),
+        ("device", ctypes.c_uint),
+        ("pciDeviceId", ctypes.c_uint),  # device id << 16 | vendor id
+        ("pciSubSystemId", ctypes.c_uint),
+        ("busId", ctypes.c_char * 32),
+    ]
+
+
 class NvmlError(RuntimeError):
     pass
 
 
+def _load_library():
+    if os.name != "nt":
+        return ctypes.CDLL("libnvidia-ml.so.1")
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidates = ["nvml.dll", os.path.join(root, "System32", "nvml.dll"),
+                  os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "NVIDIA Corporation", "NVSMI",
+                               "nvml.dll")]
+    candidates += sorted(glob.glob(os.path.join(root, "System32", "DriverStore", "FileRepository", "nv*", "nvml.dll")))
+    error: Optional[OSError] = None
+    for path in candidates:
+        try:
+            return ctypes.CDLL(path)
+        except OSError as e:
+            error = error or e
+    raise error or OSError("nvml.dll not found")
+
+
 class _Nvml:
     def __init__(self, index: int):
-        self.lib = ctypes.CDLL("libnvidia-ml.so.1")
+        self.lib = _load_library()
         self._check(self.lib.nvmlInit_v2(), "nvmlInit_v2")
         self.handle = ctypes.c_void_p()
         self._check(
@@ -107,6 +138,22 @@ class _Nvml:
         if self.lib.nvmlDeviceGetName(self.handle, buf, ctypes.c_uint(96)) == 0:
             self.name = buf.value.decode("utf-8", "replace")
         self._proc_fns = self._resolve_proc_fns()
+        self.win_mem = None  # Windows: per-process VRAM from the performance counters
+        self.win_mem_error: Optional[str] = None
+        if os.name == "nt":
+            try:
+                from . import winapi
+
+                pci = _PciInfo()
+                fn = getattr(self.lib, "nvmlDeviceGetPciInfo_v3", None)
+                dev_id = pci.pciDeviceId >> 16 if fn is not None and fn(self.handle, ctypes.byref(pci)) == 0 else None
+                luid = winapi.nvidia_luid(dev_id, index)
+                if luid is None:
+                    self.win_mem_error = "no NVIDIA display adapter found"
+                else:
+                    self.win_mem = winapi.GpuMemoryCounters(luid)
+            except OSError as e:
+                self.win_mem_error = str(e)
 
     @staticmethod
     def _check(rc: int, what: str) -> None:
@@ -191,8 +238,29 @@ class _Nvml:
         if fn is not None and fn(h, ctypes.byref(reasons)) == 0:
             snap.throttle = [name for bit, name in _THROTTLE_BITS if reasons.value & bit]
         snap.procs = self._processes(snap.proc_kind)
+        if self.win_mem is not None:
+            snap.procs = self._windows_memory(snap.procs, snap.proc_kind)
         snap.proc_util = self._process_utilization()
         return snap
+
+    def _windows_memory(self, nvml_procs: Dict[int, int], kinds: Dict[int, str]) -> Dict[int, int]:
+        """Processes on the GPU with their dedicated VRAM, from the counters. NVML's lists
+        add compute processes that have no memory yet and tell compute from graphics."""
+        try:
+            mem = self.win_mem.sample()
+        except OSError as e:
+            self.win_mem_error = str(e)
+            return nvml_procs
+        self.win_mem_error = None
+        out = {pid: mb for pid, mb in mem.items() if mb > 0}
+        for pid in nvml_procs:
+            if "compute" in kinds.get(pid, "") and pid not in out:
+                out[pid] = mem.get(pid, 0)
+        for pid in out:
+            kinds.setdefault(pid, "graphics")
+        for pid in [p for p in kinds if p not in out]:
+            del kinds[pid]
+        return out
 
 
 # ---------------------------------------------------------------------- fallbacks

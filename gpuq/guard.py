@@ -19,6 +19,10 @@ Otherwise it is submitted as a new job - with estimates from ``GPUQ_VRAM`` /
 until admitted. The slot is released at interpreter exit (or reaped if the
 process dies).
 
+On Windows, Ctrl+Break raises KeyboardInterrupt (like Ctrl+C) in programs started by
+``gpuq run`` (it sets ``GPUQ_BREAK_INTERRUPT=1``) and in a process waiting for a slot:
+that is how gpuq stops a job gracefully there, since Windows has no SIGTERM to send.
+
 Escape hatch for emergencies only: ``GPUQ_DISABLE=1``.
 """
 
@@ -46,6 +50,28 @@ def install() -> None:
     except Exception:
         pass
     sys.meta_path.insert(0, _Finder(targets))
+    if os.name == "nt" and os.environ.get("GPUQ_BREAK_INTERRUPT") == "1":
+        _break_as_interrupt()
+
+
+def _break_as_interrupt():
+    """Windows: make Ctrl+Break raise KeyboardInterrupt, unless the program handles it.
+
+    Returns the handler it replaced (to restore later), or None if nothing changed.
+    """
+    import signal
+
+    sig = getattr(signal, "SIGBREAK", None)
+    if sig is None:
+        return None
+    try:
+        old = signal.getsignal(sig)
+        if old in (signal.SIG_DFL, None):
+            signal.signal(sig, signal.default_int_handler)
+            return old
+    except (ValueError, OSError):  # not the main thread
+        pass
+    return None
 
 
 def _cuda_hidden() -> bool:
@@ -267,11 +293,17 @@ def _acquire_locked(reason: str) -> None:
         client.log("job %d waiting for the GPU: position %d, %d running, waited %s" % (jid, pos, nrun, fmt_dur(waited)))
 
     timeout = os.environ.get("GPUQ_WAIT_TIMEOUT")
+    restore = _break_as_interrupt() if os.name == "nt" else None  # Ctrl+Break cancels the wait
     try:
         state = q.wait_admitted(jid, on_wait=on_wait, timeout=float(timeout) if timeout else None)
     except BaseException:
         q.cancel(jid, reason="interrupted while waiting")
         raise
+    finally:
+        if restore is not None:
+            import signal
+
+            signal.signal(signal.SIGBREAK, restore)
     if state != "running":
         raise _Refused("[gpuq] job %d was not admitted (%s); not starting CUDA" % (jid, state))
     if time.time() - t0 > 2:
