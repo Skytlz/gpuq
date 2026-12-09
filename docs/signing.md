@@ -37,8 +37,12 @@ Each signing request waits up to 5 hours for its approval, then the job fails an
 published for Windows; re-run the failed jobs to try again.
 
 SignPath checks that each file's ProductName is `gpuq` and its ProductVersion is the version
-being released (`gpuq.__version__`, e.g. `0.1.0rc1`). The PyInstaller spec and the Inno Setup
-script write both.
+being released (`gpuq.__version__`, e.g. `0.1.0rc2`). The PyInstaller spec and the Inno Setup
+script write both. One thing to watch on the first signed release: Inno Setup pads the
+installer's version strings with trailing spaces (`"gpuq      "`), and SignPath's
+documentation doesn't say whether it trims them. If the installer's signing request is
+rejected for its metadata while the programs' request passes, that is the cause; ask
+SignPath support how to match it.
 
 ## Setting it up (once)
 
