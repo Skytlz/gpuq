@@ -88,3 +88,56 @@ jobs:
         with:
           name: app-screenshots
           path: shots/
+
+  build:
+    # The Windows build: PyInstaller folder with gpuq.exe and gpuq-gui.exe (MSYS2 GTK stack),
+    # smoke-tested as built. Uploaded as an artifact; not signed yet.
+    name: build (PyInstaller)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-gobject
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-pyinstaller
+            mingw-w64-ucrt-x86_64-pyinstaller-hooks-contrib
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          pyinstaller --noconfirm packaging/windows/gpuq.spec
+          du -sh dist/gpuq; ls dist/gpuq | head -50; find dist/gpuq -type f | wc -l
+      - name: Smoke test (outside MSYS2, as a user would run it)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $d = Resolve-Path dist\gpuq
+          $env:GPUQ_HOME = Join-Path $env:RUNNER_TEMP "gpuqhome"
+          $env:GPUQ_FAKE_GPU = '{"total_mb": 12288, "used_mb": 1536}'
+          & "$d\gpuq.exe" --version; if ($LASTEXITCODE) { throw "version" }
+          & "$d\gpuq.exe" run --name smoke --vram 1G --util 10 -- python -c "print('job ran')"
+          if ($LASTEXITCODE) { throw "run failed: $LASTEXITCODE" }
+          & "$d\gpuq.exe" history
+          # The guard, loaded by an ordinary python.org Python from the built folder:
+          $env:PYTHONPATH = "$d\pyhook"
+          python -c "import gpuq, gpuq.guard as g; print('guard', g._INSTALLED, gpuq.__file__)"
+          if ($LASTEXITCODE) { throw "guard" }
+          Remove-Item Env:PYTHONPATH
+          # The app, as built:
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $p = Start-Process -FilePath "$d\gpuq-gui.exe" -ArgumentList "--page","queue","--screenshot","$PWD\shots\built-queue.png","--quit" -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "app did not finish" }
+          if (-not (Test-Path shots\built-queue.png)) { throw "no screenshot (exit $($p.ExitCode))" }
+          & "$d\gpuq.exe" doctor; "doctor exit $LASTEXITCODE (gpuq is not installed here, so some checks fail)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpuq-windows-build
+          path: |
+            dist/gpuq
+            shots/

@@ -28,7 +28,7 @@ from .widgets import dur, gb  # noqa: E402
 
 APP_ID = "io.gpuq.Monitor"
 HERE = os.path.dirname(os.path.realpath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
+REPO = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.dirname(HERE))  # frozen: the build folder
 
 PAGES = [  # name, title, icon
     ("monitor", "Monitor", "power-profile-performance-symbolic"),

@@ -16,7 +16,10 @@ from .client import Queue
 from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
 
 # realpath: with pyhook on PYTHONPATH this module is imported via the pyhook/gpuq symlink.
-REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# Frozen (the Windows build): gpuq.exe, gpuq-gui.exe, the plain-source package (for the
+# guard in users' Pythons) and pyhook all live in the executables' folder.
+FROZEN = bool(getattr(sys, "frozen", False))
+REPO = getattr(sys, "_MEIPASS", "") if FROZEN else os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 PYHOOK = os.path.join(REPO, "pyhook")
 BIN = os.path.join(REPO, "bin", "gpuq")
 MARK_BEGIN, MARK_END = "# >>> gpuq guard >>>", "# <<< gpuq guard <<<"
@@ -201,6 +204,10 @@ def cmd_config(a, _cmd) -> int:
 
 
 def cmd_gui(a, _cmd) -> int:
+    if FROZEN:  # the console gpuq.exe hands over to the windowed gpuq-gui.exe
+        subprocess.Popen([os.path.join(REPO, "gpuq-gui.exe")] + a.gui_args, close_fds=True,
+                         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+        return 0
     try:
         import gi  # noqa: F401
 
@@ -340,6 +347,8 @@ def install_checks() -> List[Tuple[str, str, bool, str, str]]:
 
 def gpuq_argv() -> List[str]:
     """The command line that starts this gpuq's CLI (for the app)."""
+    if FROZEN:
+        return [os.path.join(REPO, "gpuq.exe")]
     return [sys.executable, BIN]
 
 
@@ -352,18 +361,25 @@ def background_popen_kwargs() -> dict:
     return {"start_new_session": True}
 
 
-def _win_pythonpath(enable: bool) -> str:
-    """Windows: add pyhook to (or remove it from) the per-user PYTHONPATH in the registry."""
+def _win_env_list(var: str, entry: str, enable: bool, first: bool = True) -> str:
+    """Windows: add ``entry`` to (or remove it from) a per-user list variable in the registry."""
     from . import winapi
 
-    current = winapi.get_user_env("PYTHONPATH") or ""
-    parts = [p for p in current.split(os.pathsep) if p and os.path.normcase(p) != os.path.normcase(PYHOOK)]
+    current = winapi.get_user_env(var) or ""
+    parts = [p for p in current.split(os.pathsep) if p and os.path.normcase(p) != os.path.normcase(entry)]
     if enable:
-        parts.insert(0, PYHOOK)
+        if first:
+            parts.insert(0, entry)
+        else:
+            parts.append(entry)
     new = os.pathsep.join(parts)
     if new != current:
-        winapi.set_user_env("PYTHONPATH", new or None)
+        winapi.set_user_env(var, new or None)
     return new
+
+
+def _win_pythonpath(enable: bool) -> str:
+    return _win_env_list("PYTHONPATH", PYHOOK, enable)
 
 
 def smart_app_control() -> Optional[str]:
@@ -385,6 +401,9 @@ def cmd_install(a, _cmd) -> int:
         if not a.no_shell:
             _win_pythonpath(True)
             print("updated  per-user PYTHONPATH (HKCU\\Environment), %s first" % PYHOOK)
+        if FROZEN:
+            _win_env_list("Path", REPO, True, first=False)
+            print("updated  per-user PATH: added %s" % REPO)
         config.ensure_home()
         if not os.path.exists(config.config_path()):
             config.save(config.load())
@@ -428,6 +447,9 @@ def cmd_uninstall(a, _cmd) -> int:
     if os.name == "nt":
         _win_pythonpath(False)
         print("cleaned  per-user PYTHONPATH (HKCU\\Environment)")
+        if FROZEN:
+            _win_env_list("Path", REPO, False)
+            print("cleaned  per-user PATH")
         print("Queue state in %s was kept." % config.home())
         return 0
     link, bashrc, envd = _paths()
