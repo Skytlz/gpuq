@@ -1,10 +1,12 @@
 """Training curves: finding each job's files (gpuq/metrics.py, the guard's TensorBoard
-writer hook, ``gpuq run --tb``).
+writer hook, ``gpuq run --tb``) and ``gpuq.metrics.log()``.
 
 Fake ``tensorboard`` / ``tensorboardX`` packages stand in for the real ones; the
 programs run as real processes with the guard installed, against a scratch GPUQ_HOME.
 """
 
+import glob
+import io
 import json
 import os
 import shutil
@@ -346,6 +348,306 @@ class HookParts(unittest.TestCase):
             (rec,) = [json.loads(line) for line in f]
         self.assertEqual((rec["kind"], rec["path"], rec["pid"]), ("tbdir", os.path.abspath("rel/dir"), 3))
         self.assertEqual(os.listdir(metrics.metrics_dir()), ["12.sources"])
+
+
+class Log(CurvesBase):
+    """``metrics.log()`` in a training script: one .jsonl file per process of the job."""
+
+    def lines(self, job):
+        """{pid: [raw lines]} of job ``job``'s .jsonl files."""
+        out = {}
+        for path in glob.glob(os.path.join(self.home, "metrics", "%d.*.jsonl" % job)):
+            with open(path, encoding="utf-8", newline="") as f:
+                out[int(os.path.basename(path).split(".")[1])] = f.read().splitlines(True)
+        return out
+
+    def records(self, job):
+        """{pid: [(step, values)]} of job ``job``'s .jsonl files."""
+        return {pid: [(r["step"], r["values"]) for r in map(json.loads, lines)]
+                for pid, lines in self.lines(job).items()}
+
+    def test_lines_inside_a_job(self):
+        code = """
+            import os
+            from gpuq import metrics
+            metrics.log(10, {"loss/entropy": 1.5, "kl": 0.25, "x y": 3}, kl=0.5, lr=0.001)
+            metrics.log(20, lr=0.002)
+            metrics.log(30, {"loss/entropy": -1})
+            print(os.getpid())
+        """
+        t0 = time.time()
+        r = self.py(code, GPUQ_JOB_ID="7")
+        t1 = time.time()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        pid = int(r.stdout)
+        folder = os.path.join(self.home, "metrics")
+        self.assertEqual(os.listdir(folder), ["7.%d.jsonl" % pid])  # and not in the sources file
+        lines = self.lines(7)[pid]
+        recs = [json.loads(line) for line in lines]
+        self.assertEqual([(r["step"], r["values"]) for r in recs], [
+            (10, {"loss/entropy": 1.5, "kl": 0.5, "x y": 3.0, "lr": 0.001}),  # the keyword wins
+            (20, {"lr": 0.002}),
+            (30, {"loss/entropy": -1.0}),
+        ])
+        self.assertEqual(list(recs[0]["values"]), ["loss/entropy", "kl", "x y", "lr"])
+        for line, rec in zip(lines, recs):
+            self.assertEqual(list(rec), ["step", "ts", "values"])
+            self.assertTrue(t0 - 1 <= rec["ts"] <= t1 + 1)
+            self.assertTrue(line.endswith("}\n"), line)
+        self.assertEqual(lines[1], '{"step": 20, "ts": %s, "values": {"lr": 0.002}}\n' % json.dumps(recs[1]["ts"]))
+        self.assertTrue(self.no_jobs(), "log() must not queue anything")
+        if not WINDOWS:
+            self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(os.path.join(folder, "7.%d.jsonl" % pid)).st_mode & 0o777, 0o600)
+
+    def test_outside_a_job_nothing_is_written(self):
+        code = """
+            from gpuq import metrics
+            metrics.log(1, {"loss/x": 1.0}, kl=2.0)
+            print("ok")
+        """
+        for env in ({}, {"GPUQ_JOB_ID": ""}, {"GPUQ_JOB_ID": "7", "GPUQ_DISABLE": "1"}):
+            r = self.py(code, **env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "ok\n", ""), env)
+            self.assertFalse(os.path.exists(os.path.join(self.home, "metrics")), env)
+        self.assertTrue(self.no_jobs())
+
+    def test_calls_after_the_guard_queues_the_program_are_recorded(self):
+        code = """
+            import json, os
+            from gpuq import metrics
+            metrics.log(1, x=1)  # not in a job yet: dropped
+            import torch
+            torch.cuda._lazy_init()  # the guard queues this program as a new job here
+            metrics.log(2, x=2)
+            print(json.dumps({"job": os.environ.get("GPUQ_JOB_ID"), "pid": os.getpid()}))
+        """
+        r = self.py(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        job = self.jobs()[0]
+        self.assertEqual((job["source"], str(job["id"])), ("guard", out["job"]))
+        self.assertEqual(self.records(job["id"]), {out["pid"]: [(2, {"x": 2.0})]})
+        self.assertEqual(os.listdir(os.path.join(self.home, "metrics")), ["%d.%d.jsonl" % (job["id"], out["pid"])])
+
+    def test_values_and_steps_of_other_types(self):
+        code = """
+            import math
+            from gpuq import metrics
+
+            class Tensor:  # a one-element torch tensor, as far as float() and int() go
+                def __init__(self, v):
+                    self.v = v
+                def __float__(self):
+                    return float(self.v)
+                def __index__(self):
+                    return int(self.v)
+
+            class Int64:  # a numpy integer
+                def __init__(self, v):
+                    self.v = v
+                def __index__(self):
+                    return self.v
+
+            class Batch:  # a tensor of several elements
+                def __float__(self):
+                    raise RuntimeError("a Tensor with 2 elements cannot be converted to Scalar")
+
+            metrics.log(Int64(5), {"t": Tensor(2.5), "on": True, 3: 4, "word": "abc", "none": None,
+                                   "batch": Batch(), "nan": math.nan}, inf=math.inf, ninf=-math.inf, k=7)
+            metrics.log(Tensor(6), x=1)
+            for step in ("six", None, math.nan, math.inf, object()):  # not a step: nothing
+                metrics.log(step, x=1)
+            metrics.log(7, word="abc", none=None)  # no value left: nothing
+            metrics.log(8)
+            metrics.log(9, {})
+            print("ok")
+        """
+        r = self.py(code, GPUQ_JOB_ID="7")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "ok\n", ""))
+        (pid, lines), = self.lines(7).items()
+        self.assertEqual(self.records(7)[pid], [
+            (5, {"t": 2.5, "on": 1.0, "3": 4.0, "nan": None, "inf": None, "ninf": None, "k": 7.0}),
+            (6, {"x": 1.0}),
+        ])
+        self.assertIn('"nan": null', lines[0])  # strict JSON: no NaN or Infinity
+        for bad in ("NaN", "Infinity"):
+            self.assertNotIn(bad, "".join(lines))
+        r = self.py(code, GPUQ_JOB_ID="8", GPUQ_DEBUG="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for what in ("'word' is not a number", "'batch' is not a number", "step 'six' is not a whole number"):
+            self.assertIn(what, r.stderr)
+
+    @unittest.skipIf(WINDOWS, "fork()")
+    def test_a_forked_child_writes_its_own_file(self):
+        code = """
+            import json, os, signal, threading, warnings
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork() next to a thread (Python 3.12+)
+            from gpuq import metrics
+            metrics.log(1, who=0)  # the parent's file is open when it forks
+            # Another thread holds the lock when the process forks: the child must not wait for it.
+            held, done = threading.Event(), threading.Event()
+            def hold():
+                with metrics._LOCK:
+                    held.set()
+                    done.wait()
+            threading.Thread(target=hold).start()
+            held.wait()
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(20)  # a stuck child dies instead of hanging the test
+                metrics.log(2, who=1)
+                os._exit(0)
+            _, status = os.waitpid(pid, 0)
+            done.set()
+            metrics.log(3, who=0)
+            print(json.dumps({"parent": os.getpid(), "child": pid, "status": status}))
+        """
+        r = self.py(code, GPUQ_JOB_ID="7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["status"], 0, "the child got stuck on the parent's lock")
+        self.assertEqual(self.records(7), {out["parent"]: [(1, {"who": 0.0}), (3, {"who": 0.0})],
+                                           out["child"]: [(2, {"who": 1.0})]})
+
+    def test_threads_logging_at_once(self):
+        code = """
+            import threading
+            from gpuq import metrics
+            def work(t):
+                for i in range(500):
+                    metrics.log(i, {"thread": t, "i": i, "pad/" + "x" * 200: 1.0})
+            ts = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        """
+        r = self.py(code, GPUQ_JOB_ID="7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (recs,) = self.records(7).values()
+        self.assertEqual(len(recs), 8 * 500)
+        self.assertEqual({(v["thread"], v["i"]) for _step, v in recs}, {(t, i) for t in range(8) for i in range(500)})
+
+    @unittest.skipIf(WINDOWS or os.geteuid() == 0, "needs a folder the user can't write to")
+    def test_an_unwritable_metrics_folder_does_not_stop_the_program(self):
+        folder = os.path.join(self.home, "metrics")
+        os.makedirs(folder, mode=0o500)
+        os.chmod(folder, 0o500)
+        self.addCleanup(os.chmod, folder, 0o700)
+        code = """
+            from gpuq import metrics
+            for step in range(3):
+                metrics.log(step, x=1.0)
+            print("still here")
+        """
+        r = self.py(code, GPUQ_JOB_ID="7")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "still here\n", ""))
+        self.assertEqual(os.listdir(folder), [])
+        r = self.py(code, GPUQ_JOB_ID="7", GPUQ_DEBUG="1")
+        self.assertEqual((r.returncode, r.stdout), (0, "still here\n"), r.stderr)
+        self.assertEqual(r.stderr.count("could not open"), 1, r.stderr)  # tried once, not at every call
+
+    def test_import_stays_light(self):
+        code = """
+            import json, sys
+            from gpuq import metrics
+            metrics.log(1, x=1.0)
+            print(json.dumps(sorted(m for m in sys.modules if m == "gpuq" or m.startswith("gpuq."))))
+        """
+        r = self.py(code, GPUQ_JOB_ID="7")  # with the guard
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), ["gpuq", "gpuq.config", "gpuq.guard", "gpuq.metrics"])
+        r = self.py(code, GPUQ_JOB_ID="7", PYTHONPATH=ti.ROOT)  # without it
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), ["gpuq", "gpuq.config", "gpuq.metrics"])
+        self.assertEqual(len(self.records(7)), 2)
+
+
+class LogParts(unittest.TestCase):
+    """``metrics.log()`` called directly in this process."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="gpuq-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {"GPUQ_HOME": self.tmp, "GPUQ_JOB_ID": "7"})
+        env.start()
+        self.addCleanup(env.stop)
+        for k in ("GPUQ_DISABLE", "GPUQ_DEBUG"):
+            os.environ.pop(k, None)
+        metrics._reset()
+        self.addCleanup(metrics._reset)  # closes the file before the folder goes
+
+    def read(self, job, pid=None):
+        with open(metrics.jsonl_path(job, os.getpid() if pid is None else pid), encoding="utf-8") as f:
+            return [(r["step"], r["values"]) for r in map(json.loads, f)]
+
+    def test_the_size_cap(self):
+        os.environ["GPUQ_DEBUG"] = "1"
+        err = io.StringIO()
+        with mock.patch.object(metrics, "MAX_FILE_BYTES", 1000), mock.patch("sys.stderr", err):
+            for step in range(100):
+                metrics.log(step, loss=0.5)
+        path = metrics.jsonl_path(7, os.getpid())
+        size = os.path.getsize(path)
+        recs = self.read(7)
+        self.assertLessEqual(size, 1000)
+        self.assertGreater(size, 1000 - 2 * size // len(recs))  # stopped at the cap, not long before
+        self.assertEqual(recs, [(step, {"loss": 0.5}) for step in range(len(recs))])  # whole lines
+        self.assertEqual(err.getvalue().count("has reached"), 1, err.getvalue())  # said once
+        metrics.log(1000, loss=0.5)  # stopped for good, even under a bigger cap
+        self.assertEqual(os.path.getsize(path), size)
+
+    def test_a_new_pid_gets_its_own_file(self):
+        # A fork that skipped Python's at-fork hooks: the pid changes under log().
+        metrics.log(1, x=1)
+        fd = metrics._OUT["fd"]
+        ino = os.fstat(fd).st_ino
+        real = os.getpid()
+        with mock.patch("os.getpid", return_value=real + 100000):
+            metrics.log(2, x=2)
+        child_fd = metrics._OUT["fd"]
+        self.assertEqual(self.read(7, real + 100000), [(2, {"x": 2.0})])
+        self.assertEqual(os.fstat(fd).st_ino, ino)  # the parent's file is not closed under it...
+        os.close(fd)  # (in a real child, the child's own copy; here the test's to close)
+        metrics.log(3, x=3)
+        self.assertEqual(self.read(7), [(1, {"x": 1.0}), (3, {"x": 3.0})])  # ...nor written to
+        os.close(child_fd)
+
+    def test_another_job(self):
+        metrics.log(1, x=1)
+        os.environ["GPUQ_JOB_ID"] = "8"
+        metrics.log(2, x=2)
+        self.assertEqual((self.read(7), self.read(8)), ([(1, {"x": 1.0})], [(2, {"x": 2.0})]))
+
+    def test_the_job_the_guard_found(self):
+        # A job's descendant whose environment lost GPUQ_JOB_ID: the guard found its job.
+        del os.environ["GPUQ_JOB_ID"]
+        metrics.log(1, x=1)
+        self.assertFalse(os.path.exists(metrics.metrics_dir()))
+        with mock.patch.dict(guard._STATE, job=5):
+            metrics.log(2, x=2)
+        self.assertEqual(self.read(5), [(2, {"x": 2.0})])
+
+    def test_never_raises(self):
+        class Evil:
+            def __float__(self):
+                raise SystemError("boom")
+
+            def __str__(self):
+                raise SystemError("boom")
+
+        os.environ["GPUQ_JOB_ID"] = "not a job"
+        metrics.log(1, x=1)
+        os.environ["GPUQ_JOB_ID"] = "7"
+        metrics.log(1, {Evil(): 1, "y": Evil()}, x=1)
+        metrics.log(2, 0.5)  # values not in a dict: nothing
+        metrics.log(3, [("a", 1)])
+        with mock.patch("os.write", side_effect=OSError(28, "No space left on device")):
+            metrics.log(4, x=4)
+        metrics.log(5, x=5)  # stopped after a failed write
+        self.assertEqual(self.read(7), [(1, {"x": 1.0})])
 
 
 class RunTb(CurvesBase):
