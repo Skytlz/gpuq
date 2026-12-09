@@ -171,8 +171,10 @@ jobs:
           if ($LASTEXITCODE) { throw "guard" }
           Remove-Item Env:PYTHONPATH
           # Setup refuses to replace files while a gpuq program runs (a job, here).
-          $hold = Start-Process "$app\gpuq.exe" -ArgumentList "run", "--name", "hold", "--vram", "1G", "--", "python", "-c", "import time; time.sleep(60)" -PassThru -WindowStyle Hidden
+          # (One argument string: Start-Process doesn't quote list items that contain spaces.)
+          $hold = Start-Process "$app\gpuq.exe" -ArgumentList 'run --name hold --vram 1G -- python -c "import time; time.sleep(60)"' -PassThru -WindowStyle Hidden
           Start-Sleep 3
+          if ($hold.HasExited) { throw "the job that holds gpuq ended early (exit code $($hold.ExitCode))" }
           $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru -Wait
           "setup while gpuq runs: exit code $($p.ExitCode)"
           Stop-Process -Id $hold.Id -Force; $hold.WaitForExit(10000) | Out-Null
