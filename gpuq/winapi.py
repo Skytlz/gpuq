@@ -13,7 +13,7 @@ import signal
 import threading
 import time
 from ctypes import wintypes as wt
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 MIB = 1024 * 1024
 
@@ -438,12 +438,17 @@ class GpuMemoryCounters:
 
     Under WDDM, NVML cannot report VRAM per process; these counters (what Task Manager
     shows) track it exactly. A fresh query per sample, so new processes always appear.
+    An adapter's LUID changes when Windows re-enumerates it (a reboot, a driver reset or
+    update). When no instance carries ours, ``resolve`` (if given) finds the adapter's
+    current LUID, at most every RESOLVE_EVERY_S seconds.
     """
 
     PATH = r"\GPU Process Memory(*)\Dedicated Usage"
+    RESOLVE_EVERY_S = 30.0
 
-    def __init__(self, luid: str):
+    def __init__(self, luid: str, resolve: Optional[Callable[[], Optional[str]]] = None):
         self.luid = luid.lower()
+        self.resolve, self._resolved_at = resolve, time.time()
         lib = self.lib = ctypes.WinDLL("pdh")
         H, R = ctypes.c_void_p, ctypes.c_uint32
         for name, args in (("PdhOpenQueryW", [wt.LPCWSTR, ctypes.c_size_t, _P(H)]),
@@ -488,17 +493,31 @@ class GpuMemoryCounters:
             if rc:
                 raise OSError("PdhGetFormattedCounterArrayW: 0x%08x" % rc)
             items = ctypes.cast(buf, _P(self.Item))
-            out: Dict[int, int] = {}
+            rows = []
             for i in range(n.value):
                 it = items[i]
                 if it.FmtValue.CStatus not in (0, 1):
                     continue
                 pid, luid = parse_instance(it.szName)
-                if pid is not None and luid == self.luid:
-                    out[pid] = out.get(pid, 0) + int(it.FmtValue.u.largeValue // MIB)
-            return out
+                if pid is not None:
+                    rows.append((pid, luid, int(it.FmtValue.u.largeValue // MIB)))
+            return self._select(rows)
         finally:
             lib.PdhCloseQuery(q)
+
+    def _select(self, rows: List[Tuple[int, Optional[str], int]]) -> Dict[int, int]:
+        """pid -> MiB for our adapter, from (pid, luid, MiB) rows of all adapters."""
+        if self.resolve is not None and not any(luid == self.luid for _, luid, _ in rows) \
+                and time.time() - self._resolved_at >= self.RESOLVE_EVERY_S:
+            self._resolved_at = time.time()
+            new = self.resolve()
+            if new:
+                self.luid = new.lower()
+        out: Dict[int, int] = {}
+        for pid, luid, mb in rows:
+            if luid == self.luid:
+                out[pid] = out.get(pid, 0) + mb
+        return out
 
 
 def parse_instance(name: str) -> Tuple[Optional[int], Optional[str]]:

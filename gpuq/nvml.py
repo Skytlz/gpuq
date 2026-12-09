@@ -152,7 +152,7 @@ class _Nvml:
                 if luid is None:
                     self.win_mem_error = "no NVIDIA display adapter found"
                 else:
-                    self.win_mem = winapi.GpuMemoryCounters(luid)
+                    self.win_mem = winapi.GpuMemoryCounters(luid, lambda: winapi.nvidia_luid(dev_id, index))
             except OSError as e:
                 self.win_mem_error = str(e)
 

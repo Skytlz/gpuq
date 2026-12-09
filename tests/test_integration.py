@@ -445,6 +445,29 @@ class WindowsInstall(Base):
 
 
 @unittest.skipUnless(WINDOWS, "Windows")
+class WindowsCounters(unittest.TestCase):
+    def test_instance_names_parse(self):
+        from gpuq import winapi
+
+        self.assertEqual(winapi.parse_instance("pid_1234_luid_0x00000000_0x00009C62_phys_0"),
+                         (1234, "00000000_00009c62"))
+        self.assertEqual(winapi.parse_instance("_Total"), (None, None))
+
+    def test_a_changed_adapter_luid_is_found_again(self):
+        # The LUID changes when Windows re-enumerates the adapter (reboot, driver reset).
+        from gpuq import winapi
+
+        c = object.__new__(winapi.GpuMemoryCounters)
+        c.luid, c._resolved_at = "00000000_00009c62", 0.0
+        c.resolve = lambda: "00000000_000096c1"
+        rows = [(4, "00000000_000096c1", 3), (42, "00000000_000096c1", 1105), (7, "00000000_0000aaaa", 50)]
+        self.assertEqual(c._select(rows), {4: 3, 42: 1105})
+        self.assertEqual(c.luid, "00000000_000096c1")
+        c.resolve = lambda: self.fail("must not look again while the LUID is present")
+        self.assertEqual(c._select(rows), {4: 3, 42: 1105})
+
+
+@unittest.skipUnless(WINDOWS, "Windows")
 class WindowsStop(Base):
     CHILD = ("import sys, time\n"
              "try:\n"
