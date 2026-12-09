@@ -9,4 +9,4 @@ The package is stdlib-only and supports Python 3.9+, because the guard is
 imported by whichever interpreter (system or venv) runs the CUDA program.
 """
 
-__version__ = "0.1.0rc1"
+__version__ = "0.1.0rc2"

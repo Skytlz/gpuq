@@ -1,13 +1,14 @@
 name: windows
 
-# The Windows port (work in progress on the windows-port branch): the test suite, and the
-# hardware probe on a GPU-less runner (everything but its GPU parts).
+# The Windows port: the test suite, the hardware probe on a GPU-less runner (everything but
+# its GPU parts), the app under MSYS2, and the build: the PyInstaller folder and installer.
 # A v* tag also builds the release files, signs them (once SignPath is set up, see
 # docs/signing.md) and adds them to the GitHub release that packages.yml creates.
 on:
   push:
-    branches: [windows-port]
+    branches: [master]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 jobs:

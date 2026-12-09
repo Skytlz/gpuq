@@ -4,12 +4,12 @@
 
 # gpuq
 
-**A queue that every CUDA program on a shared Linux GPU goes through,<br>
+**A queue that every CUDA program on a shared NVIDIA GPU goes through,<br>
 so jobs run side by side when they fit and wait their turn when they don't.**
 
 [![tests](https://github.com/Skytlz/gpu-queue/actions/workflows/tests.yml/badge.svg)](https://github.com/Skytlz/gpu-queue/actions/workflows/tests.yml)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white)
-![Linux + NVIDIA](https://img.shields.io/badge/linux-NVIDIA%20GPUs-76b900?logo=nvidia&logoColor=white)
+![Linux and Windows + NVIDIA](https://img.shields.io/badge/linux%20%7C%20windows-NVIDIA%20GPUs-76b900?logo=nvidia&logoColor=white)
 ![GTK 4 + libadwaita](https://img.shields.io/badge/app-GTK%204%20%2B%20libadwaita-4a86cf?logo=gnome&logoColor=white)
 ![No dependencies](https://img.shields.io/badge/dependencies-none-2ea44f)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -241,8 +241,8 @@ exit. The capacity rules hold either way; only the order can drift until then.
 
 ## Requirements
 
-* Linux with an NVIDIA GPU and driver. Telemetry comes from NVML
-  (`libnvidia-ml.so`, via ctypes), with `nvidia-smi` as a fallback.
+* Linux, or Windows 10/11 (x64), with an NVIDIA GPU and driver. Telemetry comes from NVML
+  (`libnvidia-ml.so` / `nvml.dll`, via ctypes), with `nvidia-smi` as a fallback.
 * Python 3.9 or newer. The core uses only the standard library.
 * For the app: PyGObject with GTK ≥ 4.12 and libadwaita ≥ 1.5.
   Arch: `pacman -S python-gobject gtk4 libadwaita` ·
@@ -261,14 +261,29 @@ builds an Arch package. Each installs gpuq under `/usr/lib/gpuq` with `gpuq` on 
 and the app in the app grid:
 
 ```bash
-sudo apt install ./gpuq_0.1.0-rc1_all.deb          # Debian / Ubuntu
-sudo dnf install ./gpuq-0.1.0-rc1.noarch.rpm       # Fedora
+sudo apt install ./gpuq_0.1.0-rc2_all.deb          # Debian / Ubuntu
+sudo dnf install ./gpuq-0.1.0-rc2.noarch.rpm       # Fedora
 makepkg -si                                        # Arch, in packaging/arch
 gpuq install                                       # then, as each user whose programs go through the queue
 ```
 
 A package never turns the guard on by itself: `gpuq install` adds it for the user who
 runs it, and `gpuq uninstall` removes it.
+
+### Windows
+
+Releases also carry `gpuq-<version>-windows-x64-setup.exe`, which installs `gpuq` and the
+GPU Queue app (Python and GTK included) for the current user, with no administrator rights.
+Its Tasks page has one checkbox for each change to your environment: the guard on
+`PYTHONPATH` and `gpuq` on `PATH`. Uninstalling removes both and keeps the job history.
+`gpuq-<version>-windows-x64.zip` is the same folder, to unpack anywhere and set up with
+`gpuq.exe install`.
+
+The Windows build is new, and not signed yet ([`docs/signing.md`](docs/signing.md)).
+SmartScreen warns about an unknown publisher, and with Smart App Control on, Windows won't
+run it at all. Smart App Control blocks PyTorch's own DLLs too, so machines that run
+PyTorch usually have it off. Design notes and the hardware test are in
+[`docs/windows-port.md`](docs/windows-port.md).
 
 ### From a checkout
 
