@@ -317,7 +317,7 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
         conn.execute("SELECT * FROM job_samples").fetchall()
         conn.execute("SELECT queue_pos FROM jobs").fetchall()
         conn.close()
@@ -491,7 +491,7 @@ class QueueControls(Base):
         r = self.gpuq("status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
         conn.close()
@@ -632,6 +632,39 @@ class PauseAndRestart(Base):
         self.assertIn("cwd=" + os.path.realpath(folder), text.replace(folder, os.path.realpath(folder)))
         self.assertIn("env=marker-42", text)
         self.assertFalse(os.path.exists(os.path.join(self.home, "jobs", "%d.json" % jid)), "saved spec kept")
+
+    def test_older_gpuq_code_cannot_start_jobs_in_a_paused_queue_or_lose_parked_ones(self):
+        # gpuq processes started before pausing existed run the old scheduler until they exit;
+        # this is how it admits a job and how its reaper ends one whose process is gone.
+        r = self.gpuq("pause")
+        self.assertIn("queue paused", r.stdout)
+        p, jid = self.queue("held")
+        conn = sqlite3.connect(os.path.join(self.home, "queue.db"))
+        try:
+            cur = conn.execute("UPDATE jobs SET state='running', start_ts=? WHERE id=? AND state='waiting'",
+                               (time.time(), jid))
+            conn.commit()
+            self.assertEqual(cur.rowcount, 0)
+            self.assertEqual(self.state(jid), "waiting")
+            r = self.gpuq("start", str(jid))  # by hand, it still starts
+            self.assertIn("started ahead of the queue", r.stdout, r.stderr)
+            p.communicate(timeout=60)
+            self.assertEqual(self.state(jid), "done")
+            p2, jid2, _folder = self._restartable("parked")
+            p2.kill()
+            p2.communicate(timeout=10)
+            self.gpuq("status")  # parks it
+            self.assertIsNotNone(self.job(jid2)["parked_ts"])
+            conn.execute("UPDATE jobs SET state='lost', end_ts=? WHERE id=?", (time.time(), jid2))
+            conn.commit()
+            self.assertEqual(self.state(jid2), "waiting")
+            self.gpuq("resume")
+            self.wait_until(lambda js: any(j["id"] == jid2 and j["state"] == "done" for j in js), "the parked job")
+            conn.execute("UPDATE jobs SET state='lost', end_ts=? WHERE id=?", (time.time(), jid))  # not parked
+            conn.commit()
+            self.assertEqual(self.state(jid), "lost")
+        finally:
+            conn.close()
 
     def test_killed_waiting_job_is_parked_and_resume_restarts_it(self):
         # A hard kill (or power loss) gives gpuq no chance to react: the next pass parks it.

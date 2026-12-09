@@ -292,9 +292,9 @@ program, so they end with it.
 Programs that started waiting under an older gpuq keep its code in memory, and
 their scheduling passes still order the queue by priority, then FIFO, until they
 exit. The capacity rules hold either way; only the order can drift until then.
-Code older than `gpuq pause` doesn't know about a paused queue or parked jobs,
-so while such programs are still waiting, they can start jobs in a paused queue
-and mark parked jobs `lost`.
+Code older than `gpuq pause` doesn't know about a paused queue or parked jobs;
+the queue database holds both against it (since schema 11), so such programs
+can't start jobs in a paused queue or mark parked jobs `lost`.
 
 ## Failure handling
 

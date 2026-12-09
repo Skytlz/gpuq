@@ -609,12 +609,14 @@ class Queue:
             if row["parked_ts"]:
                 raise QueueError("its gpuq process has ended; `gpuq resume` (Start in the app) restarts it")
             running = c.execute("SELECT COUNT(*) FROM jobs WHERE state='running'").fetchone()[0]
+            _qs_set(c, "start_by_hand", str(job_id))  # lets it past a paused queue (the trigger in db.py)
             c.execute(
                 """UPDATE jobs SET state='running', start_ts=?,
                        note=CASE WHEN COALESCE(note, '')='' THEN ? ELSE note || '; ' || ? END
                    WHERE id=? AND state='waiting'""",
                 (time.time(), reason, reason, job_id),
             )
+            _qs_set(c, "start_by_hand", None)
         msg = "started ahead of the queue"
         if running:
             msg += ", next to %d running job%s" % (running, "" if running == 1 else "s")

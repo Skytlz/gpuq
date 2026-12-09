@@ -56,6 +56,27 @@ CREATE TABLE IF NOT EXISTS queue_state (
     value TEXT
 );
 
+-- Kept here rather than in the scheduler, so that gpuq processes still running code from
+-- before pausing existed (it stays in memory until they exit) obey them too:
+-- while the queue is paused, a waiting job starts only when started by hand (`gpuq start`,
+-- `--now`, the app: start_now names it in start_by_hand for its own transaction)...
+CREATE TRIGGER IF NOT EXISTS paused_queue_holds_jobs
+BEFORE UPDATE OF state ON jobs
+WHEN OLD.state = 'waiting' AND NEW.state = 'running'
+ AND (SELECT value FROM queue_state WHERE key = 'paused') = '1'
+ AND COALESCE((SELECT value FROM queue_state WHERE key = 'start_by_hand'), '') <> CAST(OLD.id AS TEXT)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+
+-- ...and a parked job (its gpuq process ended; it restarts with the queue) is not lost.
+CREATE TRIGGER IF NOT EXISTS parked_jobs_are_not_lost
+BEFORE UPDATE OF state ON jobs
+WHEN OLD.parked_ts IS NOT NULL AND NEW.state = 'lost'
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+
 -- Usage of each running job over time (recorded by scheduling passes, <= 1 per 2 s).
 CREATE TABLE IF NOT EXISTS job_samples (
     job_id   INTEGER NOT NULL,
@@ -121,8 +142,9 @@ CREATE TABLE IF NOT EXISTS profiles (
 # Columns added after the first release, by name. Versions 4 (jobs.cancel_ts, Windows
 # port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
 # database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
-# 8: gpu_samples. 9: energy_days, jobs.energy_j. 10: energy_hours.
-SCHEMA_VERSION = 10
+# 8: gpu_samples. 9: energy_days, jobs.energy_j. 10: energy_hours. 11: triggers holding a
+# paused queue and parked jobs against older gpuq processes.
+SCHEMA_VERSION = 11
 ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"),
                  ("energy_j", "REAL"))
 
