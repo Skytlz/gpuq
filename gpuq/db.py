@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     torch_peak_mb INTEGER,          -- torch.cuda.max_memory_reserved() at exit
     claude        INTEGER NOT NULL DEFAULT 0,  -- submitted from a Claude Code session
     note          TEXT,
-    log_path      TEXT              -- where `--log` sent the job's output
+    log_path      TEXT,             -- where `--log` sent the job's output
+    queue_pos     REAL              -- order among waiting jobs, lower first (`gpuq move`)
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 
@@ -82,7 +83,10 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 """
 
-SCHEMA_VERSION = 3
+# 4 was used by the Windows port branch (jobs.cancel_ts); this is 5, so databases at either
+# version get the columns they lack. Columns added after the first release, by name:
+SCHEMA_VERSION = 5
+ADDED_COLUMNS = (("log_path", "TEXT"), ("queue_pos", "REAL"))
 
 
 class DB:
@@ -109,10 +113,11 @@ class DB:
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.executescript(SCHEMA)
                 # Idempotent: CREATE IF NOT EXISTS above adds missing tables (job_samples, v3);
-                # missing columns are added here (jobs.log_path, v2).
+                # missing columns are added here by name, whatever the version says.
                 cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
-                if "log_path" not in cols:
-                    self.conn.execute("ALTER TABLE jobs ADD COLUMN log_path TEXT")
+                for name, decl in ADDED_COLUMNS:
+                    if name not in cols:
+                        self.conn.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, decl))
                 self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 try:
                     os.chmod(self.path, 0o600)

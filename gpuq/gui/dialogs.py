@@ -283,9 +283,13 @@ class NewJobDialog(Adw.Dialog):
             w.connect("changed", lambda *_: self._validate())
         self.prio = Adw.SpinRow.new_with_range(-10, 10, 1)
         self.prio.set_title("Priority")
-        self.prio.set_subtitle("Higher starts first; ties go by submission order")
+        self.prio.set_subtitle("Goes ahead of waiting jobs with a lower priority")
         self.prio.set_value(0)
-        for w in (self.from_prof, self.vram, self.util, self.tim, self.prio):
+        self.now = Adw.SwitchRow(title="Start now",
+                                 subtitle="Don't wait for room: start even if other jobs are running. "
+                                          "gpuq won't check that it fits.")
+        self.now.connect("notify::active", lambda *_: self._mode_changed())
+        for w in (self.from_prof, self.vram, self.util, self.tim, self.prio, self.now):
             self.g_run.add(w)
         page.add(self.g_run)
         tv.set_content(page)
@@ -310,6 +314,7 @@ class NewJobDialog(Adw.Dialog):
         run = self.mode.get_selected() == 1
         self.g_run.set_visible(run)
         self.g_prof.set_visible(not run)
+        self.submit.set_label("Start" if run and self.now.get_active() else "Queue")
         self._validate()
 
     def _parsed(self):
@@ -367,6 +372,8 @@ class NewJobDialog(Adw.Dialog):
                 cmd += ["--extrapolate", self.extrap.get_text().strip()]
         else:
             cmd += ["run", "--name", name, "--priority", str(int(self.prio.get_value()))]
+            if self.now.get_active():
+                cmd += ["--now"]
             pid = self.prof_ids[self.from_prof.get_selected()]
             if pid is not None:
                 cmd += ["--from-profile", str(pid)]
@@ -392,6 +399,8 @@ class NewJobDialog(Adw.Dialog):
             self.window.toast("Could not start: %s" % e)
             return
         self.window.track_child(proc)
-        self.window.toast("Queued “%s”" % name, "Open log", lambda: self.window.open_path(log))
+        started = self.mode.get_selected() == 1 and self.now.get_active()
+        self.window.toast("%s “%s”" % ("Started" if started else "Queued", name), "Open log",
+                          lambda: self.window.open_path(log))
         self.window.poller.refresh_now()
         self.close()

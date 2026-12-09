@@ -12,8 +12,12 @@ A waiting job *fits* when, together with everything already running:
 Progress guarantee: when nothing queued is running, the head job is always
 admitted (even if its estimate exceeds what is free), so the queue never wedges.
 
-Order: priority (high first), then FIFO. If the head job does not fit, later
-jobs may *backfill* (EASY backfilling): start now only if they fit now *and*
+Order: the queue position (``queue_pos``, lowest first). A new job is placed after
+the last waiting job of equal or higher priority, so without manual moves this is
+priority (high first), then FIFO; `gpuq move` changes positions afterwards. Jobs
+without a position (queued by an older gpuq) come last, by priority then FIFO.
+If the head job does not fit, later jobs may *backfill* (EASY backfilling):
+start now only if they fit now *and*
 their declared runtime ends before the head job's earliest possible start
 ("shadow time", computed from running jobs' declared runtimes). If any running
 job has no runtime estimate the shadow time is unknown and nothing backfills.
@@ -40,6 +44,7 @@ class JobView:
     time_s: Optional[float] = None
     exclusive: bool = False
     actual_mb: int = 0
+    pos: Optional[float] = None  # queue position (lower first); None: queued by an older gpuq
 
     def charge_mb(self) -> int:
         return max(self.vram_mb or 0, self.actual_mb or 0)
@@ -70,7 +75,8 @@ class Policy:
 
 
 def order(waiting: Iterable[JobView]) -> List[JobView]:
-    return sorted(waiting, key=lambda j: (-j.priority, j.submit_ts, j.id))
+    """Queue order. Must match ``client.WAITING_ORDER`` (the same order in SQL)."""
+    return sorted(waiting, key=lambda j: (j.pos is None, j.pos or 0.0, -j.priority, j.submit_ts, j.id))
 
 
 def queue_capacity_mb(total_mb: int, used_mb: int, running: Iterable[JobView], policy: Policy) -> int:
