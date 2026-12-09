@@ -6,7 +6,6 @@ import json
 import os
 import shlex
 import subprocess
-import sys
 import time
 from typing import List, Optional
 
@@ -352,7 +351,7 @@ class NewJobDialog(Adw.Dialog):
         out, errors = self._parsed()
         if errors:
             return
-        from ..cli import BIN, PYHOOK
+        from ..cli import PYHOOK, background_popen_kwargs, gpuq_argv
         from ..runner import default_name
         argv = out["argv"]
         name = self.name.get_text().strip() or default_name(argv)
@@ -360,7 +359,8 @@ class NewJobDialog(Adw.Dialog):
         os.makedirs(logs, exist_ok=True)
         log = os.path.join(logs, "%s-%s.log" % (time.strftime("%Y%m%d-%H%M%S"), "".join(
             c if c.isalnum() or c in "-_." else "_" for c in name)[:40]))
-        cmd = [sys.executable, BIN]
+        cmd = gpuq_argv()
+        shown = len(cmd)
         if self.mode.get_selected() == 0:
             cmd += ["profile", "--name", name, "--max-time", "%dm" % self.max_time.get_value()]
             if self.extrap.get_text().strip():
@@ -384,10 +384,10 @@ class NewJobDialog(Adw.Dialog):
             env["PYTHONPATH"] = os.pathsep.join([PYHOOK] + pp)
         try:
             with open(log, "ab") as f:
-                f.write(("$ %s\n" % shlex.join(cmd[2:])).encode())
+                f.write(("$ gpuq %s\n" % shlex.join(cmd[shown:])).encode())
                 f.flush()
                 proc = subprocess.Popen(cmd, cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=f,
-                                        stderr=subprocess.STDOUT, start_new_session=True)
+                                        stderr=subprocess.STDOUT, **background_popen_kwargs())
         except OSError as e:
             self.window.toast("Could not start: %s" % e)
             return

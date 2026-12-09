@@ -42,3 +42,49 @@ jobs:
         with:
           name: probe-python-${{ matrix.python }}
           path: probe.json
+
+  app:
+    # The GTK 4 / libadwaita app on Windows, with MSYS2's GTK stack (the quickest to get).
+    # Screenshots of every page (fake GPU, demo jobs) are uploaded for review.
+    name: app (MSYS2 GTK 4)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-gobject
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+      - name: Versions
+        run: |
+          python -c "import sys, gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1'); from gi.repository import Gtk, Adw; print(sys.version); print('GTK', Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version(), '/ Adw', Adw.get_major_version(), Adw.get_minor_version(), Adw.get_micro_version())"
+      - name: GUI helper tests
+        run: python -m unittest discover -s tests -p test_integration.py -k GuiHelpers -v
+      - name: Full test suite under MSYS2's Python
+        continue-on-error: true
+        run: python -m unittest discover -s tests -v
+      - name: Screenshots
+        run: |
+          h="$(cygpath -u "$RUNNER_TEMP")/gpuqhome"; mkdir -p "$h" shots
+          export GPUQ_HOME="$(cygpath -w "$h")" GPUQ_FAKE_GPU='{"total_mb": 12288, "used_mb": 1536}'
+          python bin/gpuq run --name demo-train --vram 3G --util 60 --time 20m -- python -c "import time; time.sleep(300)" &
+          sleep 3
+          python bin/gpuq run --name demo-eval --exclusive --time 5m -- python -c "print('eval')" &
+          sleep 3
+          python bin/gpuq status
+          for page in monitor queue log profiles policy; do
+            timeout 90 python bin/gpuq gui --page $page --size 1100x850 --screenshot "shots/$page.png" --quit || echo "page $page failed: $?"
+          done
+          ls -la shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-screenshots
+          path: shots/

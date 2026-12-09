@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import time
 from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional
@@ -775,9 +774,10 @@ class PolicyPage(Gtk.Box):
                                            description="What makes every CUDA program go through the queue.")
         page.add(self.health)
         self.health_rows = {}
-        for key, title in (("bashrc", "Guard for terminals"), ("session", "Guard for desktop apps"),
-                           ("cli", "gpuq command"), ("claude", "Claude policy"), ("probe", "GPU telemetry"),
-                           ("db", "Queue database")):
+        from ..cli import install_checks
+
+        rows = [(key, title) for key, title, *_ in install_checks()]
+        for key, title in rows + [("claude", "Claude policy"), ("probe", "GPU telemetry"), ("db", "Queue database")]:
             r = Adw.ActionRow(title=title)
             r.set_use_markup(False)
             r.icon = Gtk.Image()
@@ -834,26 +834,12 @@ class PolicyPage(Gtk.Box):
         self.window.toast("Policy restored to defaults")
 
     def update_health(self, st: Optional[dict]) -> None:
-        from ..cli import MARK_BEGIN, PYHOOK, _paths
-
-        link, bashrc, envd = _paths()
-
-        def has(path, needle):
-            try:
-                with open(path) as f:
-                    return needle in f.read()
-            except OSError:
-                return False
+        from ..cli import _file_has, install_checks
 
         claude_md = os.path.join(os.path.expanduser("~"), ".claude", "CLAUDE.md")
-        checks = {
-            "bashrc": (has(bashrc, MARK_BEGIN), "PYTHONPATH block in %s" % bashrc, "Not installed: run gpuq install"),
-            "session": (has(envd, PYHOOK), "%s (applies after logging in)" % envd, "Not installed: run gpuq install"),
-            "cli": (bool(shutil.which("gpuq")) or os.path.exists(link), shutil.which("gpuq") or link,
-                    "gpuq is not on PATH"),
-            "claude": (has(claude_md, "gpuq"), "%s tells every Claude session to measure, then queue" % claude_md,
-                       "~/.claude/CLAUDE.md has no GPU policy"),
-        }
+        checks = {key: (ok, good, bad) for key, _title, ok, good, bad in install_checks()}
+        checks["claude"] = (_file_has(claude_md, "gpuq"), "%s tells every Claude session to measure, then queue"
+                            % claude_md, "%s has no GPU policy" % claude_md)
         if st:
             g = st["gpu"]
             ok = g["source"] in ("nvml", "nvidia-smi", "fake")

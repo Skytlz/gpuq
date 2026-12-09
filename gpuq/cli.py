@@ -297,6 +297,61 @@ def system_install() -> bool:
     return REPO.startswith(("/usr/", "/opt/"))
 
 
+def _file_has(path: str, needle: str) -> bool:
+    try:
+        with open(path) as f:
+            return needle in f.read()
+    except OSError:
+        return False
+
+
+def _win_guard_on() -> bool:
+    from . import winapi
+
+    pp = winapi.get_user_env("PYTHONPATH") or ""
+    return any(os.path.normcase(p) == os.path.normcase(PYHOOK) for p in pp.split(os.pathsep) if p)
+
+
+def guard_installed() -> bool:
+    """Has `gpuq install` enabled the guard for programs started from now on?"""
+    if os.name == "nt":
+        return _win_guard_on()
+    return _file_has(_paths()[1], MARK_BEGIN)
+
+
+def install_checks() -> List[Tuple[str, str, bool, str, str]]:
+    """What `gpuq install` set up, for the app: (key, title, ok, detail if ok, detail if not)."""
+    exe = shutil.which("gpuq")
+    if os.name == "nt":
+        return [
+            ("guard", "Guard for Python programs", _win_guard_on(),
+             "Your PYTHONPATH (per-user environment) starts with %s" % PYHOOK, "Not installed: run gpuq install"),
+            ("cli", "gpuq command", bool(exe), exe or "", "gpuq is not on PATH"),
+        ]
+    link, bashrc, envd = _paths()
+    return [
+        ("bashrc", "Guard for terminals", _file_has(bashrc, MARK_BEGIN), "PYTHONPATH block in %s" % bashrc,
+         "Not installed: run gpuq install"),
+        ("session", "Guard for desktop apps", _file_has(envd, PYHOOK), "%s (applies after logging in)" % envd,
+         "Not installed: run gpuq install"),
+        ("cli", "gpuq command", bool(exe) or os.path.exists(link), exe or link, "gpuq is not on PATH"),
+    ]
+
+
+def gpuq_argv() -> List[str]:
+    """The command line that starts this gpuq's CLI (for the app)."""
+    return [sys.executable, BIN]
+
+
+def background_popen_kwargs() -> dict:
+    """Popen options for a `gpuq run` the app starts: it outlives the window, and can
+    still be stopped gracefully."""
+    if os.name == "nt":
+        # A hidden console of its own, not a window: Ctrl+Break needs a console.
+        return {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
 def _win_pythonpath(enable: bool) -> str:
     """Windows: add pyhook to (or remove it from) the per-user PYTHONPATH in the registry."""
     from . import winapi

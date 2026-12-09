@@ -20,7 +20,7 @@ gi.require_version("Gsk", "4.0")
 gi.require_version("Graphene", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
-from .. import __version__  # noqa: E402
+from .. import __version__, config  # noqa: E402
 from .dialogs import JobDetailsDialog, NewJobDialog, PrefsDialog, load_prefs  # noqa: E402
 from .pages import LogPage, MonitorPage, PolicyPage, ProfilesPage, QueuePage  # noqa: E402
 from .poller import Poller, Snapshot  # noqa: E402
@@ -173,7 +173,8 @@ class MainWindow(Adw.ApplicationWindow):
             body = "%s ran %s · peak %s" % (r["name"] or "job %d" % jid, dur(runtime), gb(r["peak_vram_mb"] or None))
             if r["state"] == "failed" and r["exit_code"] is not None:
                 body += " · exit %d" % r["exit_code"]
-            if self.prefs["notify"] and not self.is_active():
+            # GLib has no notification backend for Windows: show a toast there instead.
+            if self.prefs["notify"] and not self.is_active() and os.name != "nt":
                 n = Gio.Notification.new(title)
                 n.set_body(body)
                 n.set_icon(Gio.ThemedIcon.new(APP_ID))
@@ -218,7 +219,14 @@ class MainWindow(Adw.ApplicationWindow):
         running = job["state"] == "running"
         if running:
             heading, verb = "Stop “%s”?" % name, "Stop Job"
-            body = "Job %d is running. gpuq will send it SIGTERM, so unsaved progress may be lost." % job["id"]
+            if os.name != "nt":
+                body = "Job %d is running. gpuq will send it SIGTERM, so unsaved progress may be lost." % job["id"]
+            elif job["source"] in ("run", "profile"):
+                body = ("Job %d is running. gpuq will press Ctrl+Break for it, which a Python program handles like "
+                        "Ctrl+C, and end it if it doesn't stop soon after. Unsaved progress may be lost." % job["id"])
+            else:
+                body = ("Job %d is running. It wasn't started by gpuq, so Windows offers no way to ask it to stop: "
+                        "gpuq will end it right away, and unsaved progress will be lost." % job["id"])
         else:
             heading, verb = "Remove “%s” from the queue?" % name, "Remove"
             body = "Job %d has not started. Its command will exit without running." % job["id"]
@@ -269,12 +277,10 @@ class MainWindow(Adw.ApplicationWindow):
 
 
 def PYHOOK_MISSING() -> bool:
-    from ..cli import MARK_BEGIN, _paths
+    from ..cli import guard_installed
 
-    _link, bashrc, _envd = _paths()
     try:
-        with open(bashrc) as f:
-            return MARK_BEGIN not in f.read()
+        return not guard_installed()
     except OSError:
         return True
 
@@ -346,7 +352,7 @@ class GpuqApp(Adw.Application):
             application_name="GPU Queue", application_icon=APP_ID, version=__version__,
             developer_name="gpuq", comments="Monitor and manage the queue every CUDA program on this machine goes "
                                             "through, so jobs share the GPU without crashing or throttling it.",
-            debug_info="repo: %s\nstate: %s" % (REPO, os.environ.get("GPUQ_HOME") or "~/.local/state/gpuq"))
+            debug_info="repo: %s\nstate: %s" % (REPO, config.home()))
         about.present(self.get_active_window())
 
     def _prefs(self):
