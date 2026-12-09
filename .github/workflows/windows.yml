@@ -116,6 +116,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          Remove-Item Env:MSYSTEM -ErrorAction SilentlyContinue  # MSYS2's Python changes path separators under it
           $d = Resolve-Path dist\gpuq
           $env:GPUQ_HOME = Join-Path $env:RUNNER_TEMP "gpuqhome"
           $env:GPUQ_FAKE_GPU = '{"total_mb": 12288, "used_mb": 1536}'
@@ -130,10 +131,15 @@ jobs:
           Remove-Item Env:PYTHONPATH
           # The app, as built:
           New-Item -ItemType Directory -Force shots | Out-Null
-          $p = Start-Process -FilePath "$d\gpuq-gui.exe" -ArgumentList "--page","queue","--screenshot","$PWD\shots\built-queue.png","--quit" -PassThru
-          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "app did not finish" }
-          if (-not (Test-Path shots\built-queue.png)) { throw "no screenshot (exit $($p.ExitCode))" }
+          foreach ($page in "monitor", "queue") {
+            $p = Start-Process -FilePath "$d\gpuq-gui.exe" -ArgumentList "--page",$page,"--screenshot","$PWD\shots\built-$page.png","--quit" -PassThru
+            if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "app did not finish" }
+            if (-not (Test-Path "shots\built-$page.png")) { throw "no screenshot of $page (exit $($p.ExitCode))" }
+          }
+          $log = Join-Path $env:GPUQ_HOME "logs\app.log"
+          if (Test-Path $log) { "--- app.log"; Get-Content $log; if (Select-String -Path $log -Pattern "Traceback|Error" -Quiet) { throw "the app logged errors" } }
           & "$d\gpuq.exe" doctor; "doctor exit $LASTEXITCODE (gpuq is not installed here, so some checks fail)"
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:

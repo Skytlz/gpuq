@@ -31,8 +31,10 @@ GI = {"gi": {"module-versions": {"Gtk": "4.0", "Gdk": "4.0", "Gsk": "4.0", "Adw"
 
 cli = Analysis([os.path.join(SPECPATH, "launch_cli.py")], pathex=[ROOT], datas=DATAS,
                excludes=["tkinter", "gi"], noarchive=False)
+# cairo (pycairo): gi imports it only when it first hands a Cairo context to Python (every
+# chart's draw function), so the analysis can't see it.
 gui = Analysis([os.path.join(SPECPATH, "launch_gui.py")], pathex=[ROOT], hooksconfig=GI,
-               excludes=["tkinter"], noarchive=False)
+               hiddenimports=["cairo"], excludes=["tkinter"], noarchive=False)
 
 cli_exe = EXE(PYZ(cli.pure), cli.scripts, [], exclude_binaries=True, name="gpuq", console=True,
               contents_directory=".")
