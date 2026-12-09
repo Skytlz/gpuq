@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Set
 
 from . import procs
-from .client import SAMPLE_EVERY_S, Queue, log
+from .client import SAMPLE_EVERY_S, Queue, QueueError, log
 from .nvml import Probe
 from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
 
@@ -301,7 +301,10 @@ def _open_log(path: Optional[str]):
 
 
 def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int, hard_limit: bool,
-            wait_timeout: Optional[float], note: Optional[str] = None, log_file: Optional[str] = None) -> int:
+            wait_timeout: Optional[float], note: Optional[str] = None, log_file: Optional[str] = None,
+            now: bool = False) -> int:
+    """Queue ``cmd``, wait for a slot, run it. ``now``: start right away, even next to
+    running jobs and whether or not it fits (``gpuq run --now``)."""
     q = Queue()
     holder = q.holder_for(os.getpid())
     if holder is not None:
@@ -316,6 +319,14 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
     )
     log("job %d (%s) queued: %s" % (jid, name, est.describe()))
+    if now:
+        try:
+            msg, warnings = q.start_now(jid, reason="started with --now")
+        except QueueError as e:  # e.g. another client's pass admitted it in the meantime
+            msg, warnings = str(e), []
+        log("job %d %s" % (jid, msg))
+        for w in warnings:
+            log("warning: %s" % w)
     if est.exclusive and est.source.startswith("default"):
         log("no estimates given -> exclusive. Measure with `gpuq profile` and pass --vram/--util/--time "
             "so jobs can share the GPU.")

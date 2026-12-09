@@ -331,7 +331,9 @@ class QueuePage(Gtk.Box):
         box.append(cap)
 
         self.g_running = Adw.PreferencesGroup(title="Running")
-        self.g_waiting = Adw.PreferencesGroup(title="Waiting", description="In the order they will be considered.")
+        self.g_waiting = Adw.PreferencesGroup(
+            title="Waiting", description="In the order they will be considered. Use a job's menu to move it or start it now.")
+        self.n_waiting = 0
         box.append(self.g_running)
         box.append(self.g_waiting)
         self.rows_running = KeyedRows(self.g_running, lambda j: self._make_job(j, True), self._update_job,
@@ -354,8 +356,33 @@ class QueuePage(Gtk.Box):
         row.progress = label("", ["caption", "numeric"], xalign=1.0)
         if running:
             side.append(row.meter)
+        else:
+            row.progress.set_width_chars(21)  # "starts in ~1 h 02 min": keeps the buttons in line
         side.append(row.progress)
         row.add_suffix(side)
+        if not running:
+            # Start it now, or change its place in the queue.
+            group = Gio.SimpleActionGroup()
+            row.actions = {}
+            for name, cb in (("start", lambda *_: self.window.confirm_start(row.job)),
+                             *[(w, lambda *_a, w=w: self.window.move_job(row.job, w))
+                               for w in ("top", "up", "down", "bottom")]):
+                act = Gio.SimpleAction.new(name, None)
+                act.connect("activate", cb)
+                group.add_action(act)
+                row.actions[name] = act
+            row.insert_action_group("job", group)
+            menu, start, move = Gio.Menu(), Gio.Menu(), Gio.Menu()
+            start.append("Start Now…", "job.start")
+            for text, name in (("Move to Top", "top"), ("Move Up", "up"), ("Move Down", "down"),
+                               ("Move to Bottom", "bottom")):
+                move.append(text, "job." + name)
+            menu.append_section(None, start)
+            menu.append_section(None, move)
+            more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, valign=Gtk.Align.CENTER,
+                                  tooltip_text="More actions")
+            more.add_css_class("flat")
+            row.add_suffix(more)
         row.add_suffix(_flat_button("process-stop-symbolic", "Stop job" if running else "Remove from queue",
                                     lambda: self.window.confirm_cancel(row.job)))
         row.r_cmd, row.v_cmd = detail_row("Command", monospace=True)
@@ -398,7 +425,11 @@ class QueuePage(Gtk.Box):
             es = j.get("est_start")
             set_text(row.progress, "start time unknown" if es is None else
                      ("next up" if es - now < 5 else "starts in ~%s" % dur(es - now)))
-            set_text(row.pos, str(j.get("position", "")))
+            pos = j.get("position") or 0
+            set_text(row.pos, str(pos or ""))
+            for name, ok in (("top", pos > 1), ("up", pos > 1), ("down", 0 < pos < self.n_waiting),
+                             ("bottom", 0 < pos < self.n_waiting)):
+                row.actions[name].set_enabled(ok)
         if row.get_title() != (j["name"] or "job %d" % j["id"]):
             row.set_title(j["name"] or "job %d" % j["id"])
         if row.get_subtitle() != sub:
@@ -445,6 +476,7 @@ class QueuePage(Gtk.Box):
         self.cap_note.set_visible(bool(notes))
         for i, w in enumerate(waiting):
             w["position"] = i + 1
+        self.n_waiting = len(waiting)
         self.rows_running.sync(running)
         self.rows_waiting.sync(waiting)
         self.g_running.set_title("Running (%d)" % len(running) if running else "Running")

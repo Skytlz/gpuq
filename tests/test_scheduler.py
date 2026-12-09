@@ -4,7 +4,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gpuq.scheduler import JobView, Policy, plan, shadow_time, simulate  # noqa: E402
+from gpuq.scheduler import JobView, Policy, order, plan, shadow_time, simulate  # noqa: E402
 from gpuq.units import parse_duration_s, parse_size_mb, parse_util  # noqa: E402
 
 TOTAL, EXTERNAL = 12288, 1536  # 12 GiB card, desktop uses 1.5 GiB
@@ -12,9 +12,9 @@ POL = Policy(headroom_mb=512, util_cap=100, max_running=4, max_temp_c=83, backfi
 CAP = TOTAL - EXTERNAL - 512  # 10240 MiB usable by the queue
 
 
-def J(id, vram=None, util=100, time_s=None, excl=False, prio=0, submit=None, start=None, actual=0):
+def J(id, vram=None, util=100, time_s=None, excl=False, prio=0, submit=None, start=None, actual=0, pos=None):
     return JobView(id=id, priority=prio, submit_ts=float(id if submit is None else submit), start_ts=start,
-                   vram_mb=vram, util=util, time_s=time_s, exclusive=excl, actual_mb=actual)
+                   vram_mb=vram, util=util, time_s=time_s, exclusive=excl, actual_mb=actual, pos=pos)
 
 
 def used(running):
@@ -79,6 +79,19 @@ class Admission(unittest.TestCase):
     def test_priority_then_fifo(self):
         waiting = [J(1, 6000, 60), J(2, 6000, 60, prio=5), J(3, 6000, 60)]
         self.assertEqual(P([], waiting), [2])
+
+    def test_queue_position_decides_order(self):
+        # Positions (from `gpuq move`) override priority and submission order...
+        jobs = [J(1, prio=5, pos=3.0), J(2, pos=1.0), J(3, prio=-1, pos=2.0)]
+        self.assertEqual([j.id for j in order(jobs)], [2, 3, 1])
+        # ...and the head of that order is what gets admitted.
+        self.assertEqual(P([J(9, excl=True, start=0)], jobs), [])
+        self.assertEqual(P([], [J(1, vram=8000, util=50, pos=2.0), J(2, vram=8000, util=50, pos=1.0)]), [2])
+
+    def test_jobs_without_position_go_last_by_priority_then_fifo(self):
+        # Queued by an older gpuq: no position yet.
+        jobs = [J(1), J(2, prio=3), J(3, pos=5.0), J(4, prio=3, submit=0.5)]
+        self.assertEqual([j.id for j in order(jobs)], [3, 4, 2, 1])
 
     def test_hot_gpu_blocks_co_runners_only(self):
         running = [J(1, 2000, 30, start=0, time_s=600)]

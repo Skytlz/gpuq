@@ -1,7 +1,7 @@
 """GPU Queue: GTK 4 / libadwaita desktop app for gpuq.
 
 Pages: Monitor (live GPU charts + every program on the GPU, queued or not),
-Queue (capacity, running and waiting jobs, cancel), Job Log (every finished
+Queue (capacity, running and waiting jobs; cancel, reorder, start now), Job Log (every finished
 job with its measured usage; details with usage charts), Profiles, Policy.
 """
 
@@ -249,6 +249,51 @@ class MainWindow(Adw.ApplicationWindow):
         d.connect("response", on_response)
         d.present(self)
 
+    def move_job(self, job: dict, where: str) -> None:
+        jid = job["id"]
+
+        def done(_res, err):
+            if err:
+                self.toast("Job %d: %s" % (jid, err))
+
+        self.poller.call(lambda q: q.move(jid, where), done)
+
+    def confirm_start(self, job: dict) -> None:
+        jid, name = job["id"], job["name"] or "job %d" % job["id"]
+
+        def done(res, err):
+            if err:
+                self.toast("Job %d: %s" % (jid, err))
+            else:
+                _msg, warnings = res
+                self.toast("Started “%s”%s" % (name, ". " + warnings[0][:1].upper() + warnings[0][1:] if warnings else ""))
+
+        def start():
+            self.poller.call(lambda q: q.start_now(jid, reason="started from the GPU Queue app"), done)
+
+        running = (getattr(self, "last_status", None) or {}).get("running") or []
+        if not running:
+            start()  # nothing to collide with
+            return
+        n = len(running)
+        body = ("%d job%s running. Job %d will start next to %s right away, without waiting for room."
+                % (n, " is" if n == 1 else "s are", jid, "it" if n == 1 else "them"))
+        if job["exclusive"]:
+            body += (" It asked for the whole GPU: nothing else will start until it ends, and gpuq can't tell "
+                     "how much memory it needs.")
+        else:
+            body += " gpuq won't check that its %s of VRAM fits." % gb(job["vram_mb"])
+        body += " If the GPU runs out of memory, this job or a running one can crash."
+        if job["claude"]:
+            body += "\n\nThis job was submitted by a Claude Code session."
+        d = Adw.AlertDialog(heading="Start “%s” now?" % name, body=body)
+        d.add_response("cancel", "Cancel")
+        d.add_response("start", "Start Now")
+        d.set_default_response("cancel")
+        d.set_close_response("cancel")
+        d.connect("response", lambda _d, response: response == "start" and start())
+        d.present(self)
+
     def _on_close(self, *_):
         self.poller.stop()
         return False
@@ -263,6 +308,14 @@ class MainWindow(Adw.ApplicationWindow):
                 self._job_opened = True
                 self.show_job(job)
                 GLib.timeout_add(1500, self._take_screenshot)
+                return False
+        if self.opts.start_job is not None and not getattr(self, "_start_opened", False):
+            st = getattr(self, "last_status", None) or {"waiting": []}
+            job = next((j for j in st["waiting"] if j["id"] == self.opts.start_job), None)
+            if job is not None:
+                self._start_opened = True
+                self.confirm_start(job)
+                GLib.timeout_add(800, self._take_screenshot)
                 return False
         if self.opts.new_job and not getattr(self, "_new_opened", False):
             self._new_opened = True
@@ -330,6 +383,8 @@ class GpuqApp(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         Gtk.IconTheme.get_for_display(display).add_search_path(os.path.join(REPO, "data", "icons"))
         Gtk.Window.set_default_icon_name(APP_ID)
+        if self.opts.screenshot:  # deterministic captures (and dialogs render even off-screen)
+            Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
         if self.opts.dark:
             Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         elif self.opts.light:
@@ -372,6 +427,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument("--shot-scale", type=float, default=1.0, help=argparse.SUPPRESS)
     p.add_argument("--open-job", type=int, help=argparse.SUPPRESS)
     p.add_argument("--new-job", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--start-job", type=int, help=argparse.SUPPRESS)
     p.add_argument("--quit", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
 

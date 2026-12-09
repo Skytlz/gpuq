@@ -12,7 +12,7 @@ import time
 from typing import List, Optional, Tuple
 
 from . import __version__, config
-from .client import Queue
+from .client import Queue, QueueError
 from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
 
 # realpath: with pyhook on PYTHONPATH this module is imported via the pyhook/gpuq symlink.
@@ -54,7 +54,7 @@ def cmd_run(a, cmd: List[str]) -> int:
     )
     q.db.close()
     return run_job(cmd, name=a.name, est=est, priority=a.priority, hard_limit=a.hard_limit,
-                   wait_timeout=_opt(parse_duration_s, a.wait_timeout), log_file=a.log)
+                   wait_timeout=_opt(parse_duration_s, a.wait_timeout), log_file=a.log, now=a.now)
 
 
 def cmd_profile(a, cmd: List[str]) -> int:
@@ -114,12 +114,12 @@ def _render_status(st: dict) -> str:
     L.append("")
     L.append("WAITING (%d)" % len(st["waiting"]))
     if st["waiting"]:
-        L.append("  %-5s %-22s %-7s %-5s %-8s %-4s %-9s %-10s %s" % ("ID", "NAME", "VRAM", "UTIL", "EST", "PRI", "WAITED", "EST.START", "SRC"))
+        L.append("  %-3s %-5s %-22s %-7s %-5s %-8s %-4s %-9s %-10s %s" % ("#", "ID", "NAME", "VRAM", "UTIL", "EST", "PRI", "WAITED", "EST.START", "SRC"))
         for w in st["waiting"]:
             es = w.get("est_start")
             eta = "unknown" if es is None else ("now" if es - now < 5 else "~" + fmt_dur(es - now))
-            L.append("  %-5d %-22.22s %-7s %-5s %-8s %-4d %-9s %-10s %s" % (
-                w["id"], w["name"] or "", "EXCL" if w["exclusive"] else fmt_mb(w["vram_mb"]),
+            L.append("  %-3d %-5d %-22.22s %-7s %-5s %-8s %-4d %-9s %-10s %s" % (
+                w["position"], w["id"], w["name"] or "", "EXCL" if w["exclusive"] else fmt_mb(w["vram_mb"]),
                 "%d%%" % w["util"], fmt_dur(w["time_s"]), w["priority"], fmt_dur(now - w["submit_ts"]),
                 eta, w["source"] + ("*" if w["claude"] else "")))
     L.append("")
@@ -183,6 +183,40 @@ def cmd_cancel(a, _cmd) -> int:
     for jid in a.ids:
         print("job %d: %s" % (jid, q.cancel(jid, reason="cancelled via gpuq cancel")))
     return 0
+
+
+def cmd_move(a, _cmd) -> int:
+    if (a.before is not None) + (a.after is not None) + (a.where is not None) != 1:
+        raise SystemExit("gpuq move: give one of WHERE (top, bottom, up, down, N), --before ID or --after ID")
+    q = Queue()
+    try:
+        if a.before is not None:
+            msg = q.move(a.id, "before", a.before)
+        elif a.after is not None:
+            msg = q.move(a.id, "after", a.after)
+        else:
+            msg = q.move(a.id, a.where)
+    except QueueError as e:
+        print("gpuq move: job %d: %s" % (a.id, e), file=sys.stderr)
+        return 1
+    print("job %d: %s" % (a.id, msg))
+    return 0
+
+
+def cmd_start(a, _cmd) -> int:
+    q = Queue()
+    rc = 0
+    for jid in a.ids:
+        try:
+            msg, warnings = q.start_now(jid, reason="started via gpuq start")
+        except QueueError as e:
+            print("gpuq start: job %d: %s" % (jid, e), file=sys.stderr)
+            rc = 1
+            continue
+        print("job %d: %s" % (jid, msg))
+        for w in warnings:
+            print("  warning: %s" % w)
+    return rc
 
 
 def cmd_config(a, _cmd) -> int:
@@ -550,6 +584,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--hard-limit", action="store_true", help="make --vram a hard torch allocator limit (OOM instead of overrun)")
     r.add_argument("--wait-timeout", help="give up if not admitted within this time")
     r.add_argument("--log", metavar="FILE", help="append the command's output to FILE (shown by the GUI)")
+    r.add_argument("--now", action="store_true",
+                   help="start right away, even next to running jobs; gpuq does not check that it fits")
     r.set_defaults(fn=cmd_run, takes_cmd=True)
 
     pr = sub.add_parser("profile", help="measure peak VRAM, GPU saturation and runtime of a command",
@@ -583,6 +619,22 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("cancel", help="cancel waiting jobs / SIGTERM running ones")
     c.add_argument("ids", type=int, nargs="+")
     c.set_defaults(fn=cmd_cancel)
+
+    mv = sub.add_parser("move", help="change a waiting job's place in the queue",
+                        description="Move a waiting job: to the top or bottom, one place up or down, to position N "
+                                    "(as in the # column of `gpuq status`), or before/after another waiting job.")
+    mv.add_argument("id", type=int, help="job id")
+    mv.add_argument("where", nargs="?", metavar="WHERE", help="top, bottom, up, down or a position N (1 = next)")
+    mv.add_argument("--before", type=int, metavar="ID", help="put it just before waiting job ID")
+    mv.add_argument("--after", type=int, metavar="ID", help="put it just after waiting job ID")
+    mv.set_defaults(fn=cmd_move)
+
+    sn = sub.add_parser("start", help="start waiting jobs now, even if other jobs are running",
+                        description="Start waiting jobs right away, ahead of the queue and next to whatever is "
+                                    "running. gpuq does not check that they fit: if the GPU runs out of memory, "
+                                    "they or other jobs can crash.")
+    sn.add_argument("ids", type=int, nargs="+")
+    sn.set_defaults(fn=cmd_start)
 
     cf = sub.add_parser("config", help="show or set policy, e.g. gpuq config headroom_mb=768")
     cf.add_argument("assignments", nargs="*", metavar="KEY=VALUE")

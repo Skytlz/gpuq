@@ -317,8 +317,9 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
         conn.execute("SELECT * FROM job_samples").fetchall()
+        conn.execute("SELECT queue_pos FROM jobs").fetchall()
         conn.close()
 
     def test_log_option_captures_output(self):
@@ -333,6 +334,174 @@ class Usage(Base):
         self.assertIn("to-stdout", text)
         self.assertIn("to-stderr", text)
         self.assertEqual(self.jobs()[0]["log_path"], log)
+
+
+class QueueControls(Base):
+    """gpuq move / gpuq start / gpuq run --now, against a GPU held by an exclusive job."""
+
+    HOLD = "import time; time.sleep(60)"
+
+    def setUp(self):
+        super().setUp()
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+        for p in self.procs:
+            try:
+                p.communicate(timeout=10)
+            except Exception:
+                pass
+        super().tearDown()
+
+    def gpuq(self, *args):
+        return subprocess.run(GPUQ + list(args), env=self.env, capture_output=True, text=True, timeout=60)
+
+    def bg(self, args):
+        p = self.spawn(args)
+        self.procs.append(p)
+        return p
+
+    def rows(self):
+        try:
+            return self.jobs()
+        except sqlite3.OperationalError:  # not created yet
+            return []
+
+    def wait_until(self, pred, what, timeout=20):
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            if pred(self.rows()):
+                return
+            time.sleep(0.1)
+        self.fail("timed out waiting for " + what)
+
+    def hold_gpu(self):
+        p = self.bg(GPUQ + ["run", "--exclusive", "--name", "hold", "--", sys.executable, "-c", self.HOLD])
+        self.wait_until(lambda js: any(j["name"] == "hold" and j["state"] == "running" for j in js), "hold to run")
+        return p
+
+    def queue(self, name, *flags):
+        n = len(self.rows())
+        p = self.bg(GPUQ + ["run", "--name", name, *(flags or ("--vram", "1G", "--util", "10")), "--",
+                            sys.executable, "-c", "print('%s ran')" % name])
+        self.wait_until(lambda js: len(js) > n and js[-1]["name"] == name, "%s to be queued" % name)
+        return p, self.rows()[-1]["id"]
+
+    def waiting(self):
+        st = json.loads(self.gpuq("status", "--json").stdout)
+        self.assertEqual([w["position"] for w in st["waiting"]], list(range(1, len(st["waiting"]) + 1)))
+        return [w["name"] for w in st["waiting"]]
+
+    def test_move_changes_the_order_and_the_scheduler_follows_it(self):
+        hold = self.hold_gpu()
+        # 6G each: only one of them fits at a time once the GPU is free.
+        ids = {n: self.queue(n, "--vram", "6G", "--util", "10", "--time", "1m")[1] for n in "abc"}
+        self.assertEqual(self.waiting(), ["a", "b", "c"])
+        for args, expect in ((("c", "top"), "cab"), (("b", "up"), "cba"), (("a", "1"), "acb"),
+                             (("b", "--before", str(ids["c"])), "abc"), (("c", "--after", str(ids["a"])), "acb"),
+                             (("b", "bottom"), "acb"), (("a", "down"), "cab")):
+            r = self.gpuq("move", str(ids[args[0]]), *args[1:])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.waiting(), list(expect), args)
+        self.assertIn("already at position 3 of 3", self.gpuq("move", str(ids["b"]), "down").stdout)
+        self.assertIn("#   ID", self.gpuq("status").stdout)
+        for args, err in (((999, "top"), "no such job"), ((ids["a"], "9"), "out of range"),
+                          ((1, "top"), "already running"), ((ids["a"], "sideways"), "unknown position"),
+                          ((ids["a"], "--before", str(ids["a"])), "itself")):
+            r = self.gpuq("move", *map(str, args))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(err, r.stderr)
+        hold.kill()  # free the GPU: the jobs now start one at a time, in queue order (c, a, b)
+        for p in self.procs[1:]:
+            p.communicate(timeout=60)
+        js = {j["name"]: j for j in self.jobs()}
+        self.assertEqual(sorted("abc", key=lambda n: js[n]["start_ts"]), list("cab"))
+
+    def test_start_runs_a_waiting_job_next_to_a_running_one(self):
+        self.hold_gpu()
+        p, jid = self.queue("x")
+        r = self.gpuq("start", str(jid))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("started ahead of the queue, next to 1 running job", r.stdout)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("x ran", out)
+        js = {j["name"]: j for j in self.jobs()}
+        self.assertEqual(js["hold"]["state"], "running")
+        self.assertEqual(js["x"]["state"], "done")
+        self.assertIn("started via gpuq start", js["x"]["note"])
+        r = self.gpuq("start", str(jid), "999")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("job %d: already done" % jid, r.stderr)
+        self.assertIn("job 999: no such job", r.stderr)
+
+    def test_start_warns_when_it_may_not_fit(self):
+        self.hold_gpu()
+        _, big = self.queue("big", "--vram", "20G", "--util", "10")  # the fake GPU has 10.5G free
+        _, excl = self.queue("excl", "--exclusive")
+        r = self.gpuq("start", str(big), str(excl))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("may run out of memory", r.stdout)
+        self.assertIn("whole GPU", r.stdout)
+
+    def test_run_now_starts_next_to_a_running_job(self):
+        self.hold_gpu()
+        r = subprocess.run(GPUQ + ["run", "--now", "--vram", "1G", "--util", "10", "--", sys.executable, "-c",
+                                   "print('now ran')"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("now ran", r.stdout)
+        self.assertIn("started ahead of the queue, next to 1 running job", r.stderr)
+        self.assertEqual({j["name"]: j["state"] for j in self.jobs()}["hold"], "running")
+
+    def test_priority_places_new_jobs_and_old_clients_rows_are_normalized(self):
+        self.hold_gpu()
+        self.queue("a")
+        self.queue("hi", "--vram", "1G", "--util", "10", "--priority", "5")
+        self.assertEqual(self.waiting(), ["hi", "a"])
+        # Rows as an older gpuq writes them: no queue_pos.
+        conn = sqlite3.connect(os.path.join(self.home, "queue.db"))
+        now = time.time()
+        for name, prio, ts in (("old-low", 0, now - 10), ("old-high", 5, now - 5)):
+            conn.execute("INSERT INTO jobs (name, source, state, priority, util, submit_ts, pid) "
+                         "VALUES (?, 'run', 'waiting', ?, 10, ?, ?)", (name, prio, ts, os.getpid()))
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.waiting(), ["hi", "a", "old-high", "old-low"])  # last, by priority
+        self.assertTrue(all(j["queue_pos"] is not None for j in self.jobs() if j["state"] == "waiting"))
+        old = [j["id"] for j in self.jobs() if j["name"] == "old-low"][0]
+        self.assertEqual(self.gpuq("move", str(old), "top").returncode, 0)
+        self.assertEqual(self.waiting(), ["old-low", "hi", "a", "old-high"])
+
+    def _migrate(self, version, extra_column):
+        path = os.path.join(self.home, "queue.db")
+        conn = sqlite3.connect(path)
+        conn.executescript("CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, cmd TEXT, cwd TEXT,"
+                           " source TEXT, state TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,"
+                           " exclusive INTEGER NOT NULL DEFAULT 0, vram_mb INTEGER, util INTEGER NOT NULL DEFAULT 100,"
+                           " time_s REAL, submit_ts REAL NOT NULL, start_ts REAL, end_ts REAL, pid INTEGER,"
+                           " pid_start INTEGER, child_pid INTEGER, child_start INTEGER, exit_code INTEGER,"
+                           " cur_vram_mb INTEGER, peak_vram_mb INTEGER, mean_util REAL, torch_peak_mb INTEGER,"
+                           " claude INTEGER NOT NULL DEFAULT 0, note TEXT, log_path TEXT, %s REAL);"
+                           "INSERT INTO jobs (name, state, submit_ts) VALUES ('old', 'done', 1);"
+                           "PRAGMA user_version=%d;" % (extra_column, version))
+        conn.close()
+        r = self.gpuq("status", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
+        conn.close()
+        self.assertTrue({"queue_pos", "cancel_ts", "log_path"} <= cols, cols)
+
+    def test_v4_database_from_the_windows_port_branch_is_migrated(self):
+        self._migrate(4, "cancel_ts")
+
+    def test_v5_database_with_queue_order_is_migrated(self):
+        self._migrate(5, "queue_pos")
 
 
 class Paths(Base):

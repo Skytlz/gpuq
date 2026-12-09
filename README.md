@@ -90,8 +90,12 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 </table>
 
 You can also queue a command from the app (profile it first, or run it with
-estimates or a stored profile), stop jobs, edit the shared policy, and get a
-notification when a job finishes. The window adapts down to phone width.
+estimates or a stored profile, optionally starting it right away), stop jobs,
+edit the shared policy, and get a notification when a job finishes. Each waiting
+job's menu (⋮) moves it to the top, up, down or to the bottom of the queue, or
+starts it now. Starting a job ahead of the queue asks first when other jobs are
+running, since gpuq then doesn't check that it fits. The window adapts down to
+phone width.
 
 <sub>Screenshots show a staged demo session: simulated GPU telemetry, with placeholder scripts as the queued jobs.</sub>
 
@@ -143,7 +147,11 @@ together with everything running:
 * **Thermal**: at or above `max_temp_c` (83 °C) no *additional* job starts
   next to running ones.
 
-**Order**: priority, then FIFO. **Backfill** (EASY): if the head job does not
+**Order**: each waiting job has a position. A new job goes after the waiting
+jobs of equal or higher priority, so by default that's priority, then FIFO;
+`gpuq move` (or the app) changes positions afterwards. `gpuq start` and
+`gpuq run --now` skip the queue altogether: the job starts at once, next to
+whatever is running, and gpuq doesn't check that it fits. **Backfill** (EASY): if the head job does not
 fit, a later job may start now only if it fits now *and* its declared runtime
 ends before the head job's earliest possible start. Good time estimates
 therefore cut queueing delay without starving big jobs. **Progress guarantee**:
@@ -190,6 +198,10 @@ gpuq status [--watch] [--json]        GPU, running and waiting jobs, ETAs
 gpuq profile [--extrapolate R/T] [--max-time 5m] [--log FILE] [--json] -- CMD
 gpuq run --vram 3.5G --util 60 --time 25m [--name N] [--priority P] [--hard-limit] [--log FILE] -- CMD
 gpuq run --from-profile N -- CMD
+gpuq run --now ... -- CMD             start right away, even next to running jobs
+gpuq move ID top|bottom|up|down|N     change a waiting job's place (N as in the # column of status)
+gpuq move ID --before ID / --after ID
+gpuq start ID...                      start waiting jobs now, ahead of the queue
 gpuq history / gpuq profiles          estimates vs. measured, stored profiles
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, backfill, ...
@@ -201,6 +213,17 @@ gpuq install / uninstall / doctor
 (`set_per_process_memory_fraction`), so an overrun OOMs that job instead of its
 neighbours. `--log FILE` sends the command's output to a file, which the app
 links from the job.
+
+`gpuq start` and `--now` are for when you know better than the estimates, e.g.
+a small job that should not wait behind a long exclusive one. gpuq warns when the
+job's declared VRAM is more than is free, when it asked for the whole GPU (then
+nothing else starts until it ends) and when it is a profiling run (jobs next to
+it skew its measurements), but starts it anyway. If the GPU runs out of memory,
+this job or a running one can crash.
+
+Programs that started waiting under an older gpuq keep its code in memory, and
+their scheduling passes still order the queue by priority, then FIFO, until they
+exit. The capacity rules hold either way; only the order can drift until then.
 
 ## Failure handling
 
@@ -272,7 +295,8 @@ python3 -m unittest discover -s tests -v
 backfill, thermal hold and ETA simulation. `test_integration.py` runs real
 processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`: serialization
 vs. sharing, the VRAM budget, the guard, slot reuse by children, cancellation,
-reaping after SIGKILL, profiling, usage sampling, schema migration and the
+reordering, starting jobs ahead of the queue, reaping after SIGKILL, profiling,
+usage sampling, schema migration and the
 desktop entry. CI runs the suite on Python 3.9 and 3.13, and builds the `.deb`,
 `.rpm` and Arch package and test-installs each in a clean Debian, Ubuntu, Fedora
 and Arch container (`packaging/smoke-test.sh`). The system was also validated on a

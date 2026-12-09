@@ -7,14 +7,23 @@ import signal
 import sqlite3
 import sys
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from . import config, procs
 from .db import DB
 from .nvml import GpuSnapshot, get_probe
 from .scheduler import JobView, Policy, plan, simulate
+from .units import fmt_mb
 
 TERMINAL = ("done", "failed", "cancelled", "lost")
+
+# The queue order in SQL: must match scheduler.order(). Jobs without a position were
+# queued by an older gpuq (still loaded in a long-running process); they go last.
+WAITING_ORDER = "queue_pos IS NULL, queue_pos, priority DESC, submit_ts, id"
+
+
+class QueueError(ValueError):
+    """A queue operation that can't be done (no such job, not waiting, bad position)."""
 
 
 def log(msg: str) -> None:
@@ -38,7 +47,22 @@ def _view(row: sqlite3.Row, actual_mb: int = 0) -> JobView:
         time_s=row["time_s"],
         exclusive=bool(row["exclusive"]),
         actual_mb=actual_mb,
+        pos=row["queue_pos"],
     )
+
+
+def _waiting(c: sqlite3.Connection) -> List[sqlite3.Row]:
+    return c.execute("SELECT id, priority, queue_pos FROM jobs WHERE state='waiting' ORDER BY " + WAITING_ORDER).fetchall()
+
+
+def _renumber(c: sqlite3.Connection, ids: List[int]) -> None:
+    """Give the waiting jobs ``ids`` the positions 1..n, in that order."""
+    for pos, jid in enumerate(ids, 1):
+        c.execute("UPDATE jobs SET queue_pos=? WHERE id=? AND queue_pos IS NOT ?", (float(pos), jid, float(pos)))
+
+
+def _not_waiting(row: Optional[sqlite3.Row]) -> QueueError:
+    return QueueError("no such job" if row is None else "already %s" % row["state"])
 
 
 def _job_alive(row: sqlite3.Row) -> bool:
@@ -122,7 +146,13 @@ class Queue:
                 (name, cmd, os.getcwd(), source, priority, int(exclusive), vram_mb, util, time_s,
                  time.time(), pid, procs.start_time(pid), int(in_claude()), note, log_path),
             )
-            return int(cur.lastrowid)
+            jid = int(cur.lastrowid)
+            # Place it after the last waiting job of equal or higher priority.
+            others = [r for r in _waiting(c) if r["id"] != jid]
+            at = max((i + 1 for i, r in enumerate(others) if r["priority"] >= priority), default=0)
+            ids = [r["id"] for r in others]
+            _renumber(c, ids[:at] + [jid] + ids[at:])
+            return jid
 
     # -------------------------------------------------------------- scheduling
     def _reap(self, c: sqlite3.Connection) -> None:
@@ -142,6 +172,8 @@ class Queue:
         snap = self.probe.snapshot()
         with self.db.tx() as c:
             self._reap(c)
+            if c.execute("SELECT 1 FROM jobs WHERE state='waiting' AND queue_pos IS NULL LIMIT 1").fetchone():
+                _renumber(c, [r["id"] for r in _waiting(c)])  # jobs queued by an older gpuq
             running = c.execute("SELECT * FROM jobs WHERE state='running'").fetchall()
             waiting = c.execute("SELECT * FROM jobs WHERE state='waiting'").fetchall()
             usage, owner = _attribute(snap, running)
@@ -182,9 +214,7 @@ class Queue:
 
     def position(self, job_id: int) -> Tuple[int, int]:
         """(1-based position among waiting jobs, number of running jobs)."""
-        rows = self.db.conn.execute(
-            "SELECT id FROM jobs WHERE state='waiting' ORDER BY priority DESC, submit_ts, id"
-        ).fetchall()
+        rows = self.db.conn.execute("SELECT id FROM jobs WHERE state='waiting' ORDER BY " + WAITING_ORDER).fetchall()
         ids = [r["id"] for r in rows]
         nrun = self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE state='running'").fetchone()[0]
         return (ids.index(job_id) + 1 if job_id in ids else 0), nrun
@@ -286,6 +316,79 @@ class Queue:
         row = self.db.conn.execute("SELECT cancel_ts FROM jobs WHERE id=?", (job_id,)).fetchone()
         return bool(row and row["cancel_ts"])
 
+    # ---------------------------------------------------------- queue order
+    def move(self, job_id: int, where: Union[str, int], ref: Optional[int] = None) -> str:
+        """Move a waiting job: ``where`` is top | bottom | up | down | a 1-based position,
+        or before | after the waiting job ``ref``. Returns its new place; raises QueueError."""
+        with self.db.tx() as c:
+            ids = [r["id"] for r in _waiting(c)]
+            if job_id not in ids:
+                raise _not_waiting(c.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone())
+            i, n = ids.index(job_id), len(ids)
+            if where in ("before", "after"):
+                if ref == job_id:
+                    raise QueueError("can't move a job %s itself" % where)
+                if ref not in ids:
+                    err = _not_waiting(c.execute("SELECT state FROM jobs WHERE id=?", (ref,)).fetchone())
+                    raise QueueError("job %s: %s" % (ref, err))
+            rest = [x for x in ids if x != job_id]
+            if where == "top":
+                at = 0
+            elif where == "bottom":
+                at = n - 1
+            elif where == "up":
+                at = max(0, i - 1)
+            elif where == "down":
+                at = min(n - 1, i + 1)
+            elif where == "before":
+                at = rest.index(ref)
+            elif where == "after":
+                at = rest.index(ref) + 1
+            else:
+                try:
+                    at = int(where) - 1
+                except (TypeError, ValueError):
+                    raise QueueError("unknown position %r (top, bottom, up, down or a number)" % (where,))
+                if not 0 <= at < n:
+                    raise QueueError("position %s is out of range: %d job%s waiting" % (where, n, "" if n == 1 else "s"))
+            _renumber(c, rest[:at] + [job_id] + rest[at:])
+        if at == i:
+            return "already at position %d of %d" % (i + 1, n)
+        return "moved to position %d of %d" % (at + 1, n)
+
+    def start_now(self, job_id: int, reason: str = "started ahead of the queue") -> Tuple[str, List[str]]:
+        """Start a waiting job right away, whatever is running and whatever fits.
+
+        Its waiting process (gpuq run, profile or the guard) sees the state change and
+        goes ahead. Returns (what happened, warnings); raises QueueError.
+        """
+        snap = self.probe.snapshot()
+        with self.db.tx() as c:
+            self._reap(c)
+            row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None or row["state"] != "waiting":
+                raise _not_waiting(row)
+            running = c.execute("SELECT COUNT(*) FROM jobs WHERE state='running'").fetchone()[0]
+            c.execute(
+                """UPDATE jobs SET state='running', start_ts=?,
+                       note=CASE WHEN COALESCE(note, '')='' THEN ? ELSE note || '; ' || ? END
+                   WHERE id=? AND state='waiting'""",
+                (time.time(), reason, reason, job_id),
+            )
+        msg = "started ahead of the queue"
+        if running:
+            msg += ", next to %d running job%s" % (running, "" if running == 1 else "s")
+        warnings = []
+        free = snap.total_mb - snap.used_mb if snap.source != "none" else None
+        if row["exclusive"]:
+            warnings.append("it asked for the whole GPU: nothing else starts until it ends")
+        elif row["vram_mb"] and free is not None and row["vram_mb"] > free:
+            warnings.append("it expects %s of VRAM but %s is free right now, so the GPU may run out of memory"
+                            % (fmt_mb(row["vram_mb"]), fmt_mb(max(0, free))))
+        if row["source"] == "profile" and running:
+            warnings.append("it is a profiling run: the jobs running next to it skew its measurements")
+        return msg, warnings
+
     def holder_for(self, pid: int) -> Optional[sqlite3.Row]:
         """The running job whose process tree contains ``pid`` (nested call / child)."""
         chain = set(procs.ancestors(pid))
@@ -300,9 +403,7 @@ class Queue:
         snap, _ = self.schedule_pass()
         conn = self.db.conn
         running = conn.execute("SELECT * FROM jobs WHERE state='running' ORDER BY start_ts").fetchall()
-        waiting = conn.execute(
-            "SELECT * FROM jobs WHERE state='waiting' ORDER BY priority DESC, submit_ts, id"
-        ).fetchall()
+        waiting = conn.execute("SELECT * FROM jobs WHERE state='waiting' ORDER BY " + WAITING_ORDER).fetchall()
         now = time.time()
         eta = simulate(
             now,
@@ -348,5 +449,5 @@ class Queue:
             "processes": processes,
             "policy": dict(self.policy.__dict__),
             "running": [dict(r) for r in running],
-            "waiting": [dict(w, est_start=eta.get(w["id"])) for w in waiting],
+            "waiting": [dict(w, est_start=eta.get(w["id"]), position=i + 1) for i, w in enumerate(waiting)],
         }

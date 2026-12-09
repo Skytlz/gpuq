@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     claude        INTEGER NOT NULL DEFAULT 0,  -- submitted from a Claude Code session
     note          TEXT,
     log_path      TEXT,             -- where `--log` sent the job's output
-    cancel_ts     REAL              -- cancel requested for a running job (Windows: its gpuq run stops it)
+    cancel_ts     REAL,             -- cancel requested for a running job (Windows: its gpuq run stops it)
+    queue_pos     REAL              -- order among waiting jobs, lower first (`gpuq move`)
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 
@@ -83,7 +84,11 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 """
 
-SCHEMA_VERSION = 4
+# Columns added after the first release, by name. Versions 4 (jobs.cancel_ts, Windows
+# port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
+# database at either version gets the column it lacks.
+SCHEMA_VERSION = 6
+ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"))
 
 
 def _lock(f) -> None:
@@ -143,12 +148,11 @@ class DB:
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.executescript(SCHEMA)
                 # Idempotent: CREATE IF NOT EXISTS above adds missing tables (job_samples, v3);
-                # missing columns are added here (jobs.log_path, v2; jobs.cancel_ts, v4).
+                # missing columns are added here by name, whatever the version says.
                 cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
-                if "log_path" not in cols:
-                    self.conn.execute("ALTER TABLE jobs ADD COLUMN log_path TEXT")
-                if "cancel_ts" not in cols:
-                    self.conn.execute("ALTER TABLE jobs ADD COLUMN cancel_ts REAL")
+                for name, decl in ADDED_COLUMNS:
+                    if name not in cols:
+                        self.conn.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, decl))
                 self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 try:
                     os.chmod(self.path, 0o600)
