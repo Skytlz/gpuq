@@ -519,7 +519,8 @@ def job_sources(job_id, start_ts=None, end_ts=None) -> List[Source]:
     folders = []
     for rec in _source_lines(metrics.sources_path(job)):
         kind, path = rec.get("kind"), rec.get("path")
-        if not isinstance(path, str) or not os.path.isabs(path):
+        # (A NUL: no file's name. On Windows, realpath() leaves such a path as it is since 3.12.)
+        if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
             continue
         try:
             path = os.path.realpath(path)

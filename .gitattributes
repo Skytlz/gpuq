@@ -1,0 +1,2 @@
+# The TensorBoard event files the tests read: bytes, with no line endings to convert.
+tests/data/tb/** binary

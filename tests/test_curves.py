@@ -1,13 +1,18 @@
 """Training curves: finding each job's files (gpuq/metrics.py, the guard's TensorBoard
-writer hook, ``gpuq run --tb``), ``gpuq.metrics.log()``, and reading them (gpuq/curves.py).
+writer hook, ``gpuq run --tb``), ``gpuq.metrics.log()``, reading them (gpuq/curves.py),
+the app's Training section and ``gpuq metrics``; at the end, all of them together.
 
 Fake ``tensorboard`` / ``tensorboardX`` packages stand in for the real ones; the
 programs run as real processes with the guard installed, against a scratch GPUQ_HOME.
-The reader's event files are made by a small encoder below (valid for TensorBoard too).
+The reader's event files are made by a small encoder below (valid for TensorBoard too),
+or were written by the real libraries (tests/data/tb, see tests/data/make_tb_fixture.py).
+A real torch is used only where there is one (``RealTorch``).
 """
 
 import contextlib
 import glob
+import importlib.util
+import inspect
 import io
 import json
 import math
@@ -132,6 +137,8 @@ class CurvesBase(ti.Base):
         self.work = os.path.join(self.tmp, "work")
         os.makedirs(self.work)
         self.use_fake("tb", "tensorboard.summary.writer.event_file_writer", FAKE_TB)
+        # gpuq's output holds "·", "–" and sparklines: UTF-8 (on Windows too, whatever the code page).
+        self.env["PYTHONIOENCODING"] = "utf-8"
 
     def use_fake(self, name, module, source):
         """Put a fake package first on the programs' path (after pyhook)."""
@@ -142,10 +149,30 @@ class CurvesBase(ti.Base):
 
     def py(self, code, **env):
         return subprocess.run([sys.executable, "-c", textwrap.dedent(code)], env=dict(self.env, **env),
-                              cwd=self.work, capture_output=True, text=True, timeout=60)
+                              cwd=self.work, capture_output=True, encoding="utf-8", timeout=60)
 
     def gpuq(self, *args, **kw):
-        return subprocess.run(ti.GPUQ + list(args), env=self.env, capture_output=True, text=True, timeout=60, **kw)
+        return subprocess.run(ti.GPUQ + list(args), env=self.env, capture_output=True, encoding="utf-8", timeout=60,
+                              **kw)
+
+    def program(self, code, name="prog.py"):
+        """``code`` as a script in the work folder (a file, not ``-c``: `gpuq run` keeps the
+        command line of a job it may restart, and Windows command lines are best kept simple)."""
+        path = os.path.join(self.work, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent(code))
+        return path
+
+    def metrics_json(self, jid, *args):
+        """`gpuq metrics JID ARGS --json`, parsed."""
+        r = self.gpuq("metrics", str(jid), *args, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    @staticmethod
+    def points(got):
+        """{tag: points} of `gpuq metrics --json` output with patterns."""
+        return {tag: d["points"] for tag, d in got["tags"].items()}
 
     def sources(self, jid):
         """The lines of job ``jid``'s sources file, or None without one."""
@@ -670,14 +697,30 @@ class RunTb(CurvesBase):
         self.assertEqual([os.path.realpath(s["path"]) for s in lines],
                          [os.path.realpath(os.path.join(self.work, "runs", "x")), os.path.realpath(other)])
 
-    @unittest.skipIf(WINDOWS, "POSIX signals")
     def test_the_folder_survives_a_parked_and_restarted_job(self):
+        # Noted when the job was queued, it is still the job's when it restarts: `gpuq metrics`
+        # then reads the restarted run's curves, its writer's and its --tb folder's.
+        self.use_fake("valid", "tensorboard.summary.writer.event_file_writer", FAKE_TB_VALID)
         self.env["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "xdg-config")
         self.addCleanup(self._cancel_leftovers)
+        prog = self.program(
+            """
+            import glob, os, shutil, sys, time
+            from tensorboard.summary.writer.event_file_writer import EventFileWriter
+            w = EventFileWriter("logs")
+            w.add_scalar("loss", 0.5, 1, 1001.0)
+            w.close()
+            # As Keras writes it: the epoch of now in the name (the --tb folder takes files of the job's run).
+            (src,) = glob.glob(os.path.join(sys.argv[1], "events.out.tfevents.*"))
+            os.makedirs(os.path.join("tb", "train"))
+            shutil.copyfile(src, os.path.join("tb", "train", "events.out.tfevents.%d.host.1.0.v2" % time.time()))
+            """
+        )
         self.gpuq("pause")
         p = subprocess.Popen(ti.GPUQ + ["run", "--vram", "1G", "--util", "10", "--tb", "tb", "--",
-                                        sys.executable, "-c", OPEN_WRITER], env=self.env, cwd=self.work,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                        sys.executable, prog, os.path.join(FIXTURE, "keras", "train")],
+                             env=self.env, cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             encoding="utf-8")
         self.addCleanup(lambda: p.poll() is None and p.kill())
         spec = os.path.join(self.home, "jobs", "1.json")
         deadline = time.time() + 30
@@ -686,9 +729,15 @@ class RunTb(CurvesBase):
         self.assertEqual(self.jobs()[0]["state"], "waiting")
         tbdir = os.path.realpath(os.path.join(self.work, "tb"))
         self.assertEqual([(s["kind"], os.path.realpath(s["path"])) for s in self.sources(1)], [("tbdir", tbdir)])
-        p.send_signal(signal.SIGTERM)  # parks the waiting job
-        _out, err = p.communicate(timeout=30)
-        self.assertIn("parked", err)
+        if WINDOWS:  # no SIGTERM: its gpuq ends outright, and the next pass parks the job
+            p.kill()
+            p.communicate(timeout=30)
+            self.assertIn("1 waiting job lost its gpuq process", self.gpuq("status").stdout)
+        else:
+            p.send_signal(signal.SIGTERM)  # parks the waiting job
+            _out, err = p.communicate(timeout=30)
+            self.assertIn("parked", err)
+        self.assertIsNotNone(self.jobs()[0]["parked_ts"])
         self.gpuq("resume")
         deadline = time.time() + 60
         while self.jobs()[0]["state"] != "done" and time.time() < deadline:
@@ -698,6 +747,10 @@ class RunTb(CurvesBase):
         self.assertEqual([s["kind"] for s in lines], ["tbdir", "tb"])  # the restarted run's writer too
         self.assertEqual(os.path.realpath(lines[0]["path"]), tbdir)
         self.assertEqual(os.path.dirname(os.path.realpath(lines[1]["path"])), os.path.realpath(os.path.join(self.work, "logs")))
+        got = self.metrics_json(1, "*", "--max-points", "0")
+        self.assertEqual([(s["label"], s["points"]) for s in got["sources"]], [("logs", 1), ("tb/train", 9)])
+        train = {"tb/train/" + tag: [[s, v, w] for s, w, v in pts] for tag, pts in KERAS_TAGS["train"].items()}
+        self.assertEqual(self.points(got), dict(train, **{"logs/loss": [[1, 0.5, 1001.0]]}))
 
     def _cancel_leftovers(self):
         for j in self.jobs():
@@ -1573,6 +1626,42 @@ class TrainingGui(ReaderBase):
                          ["profile", "--name", "t", "--max-time", "5m", "--extrapolate", "20/5000", "--log", "/l.log",
                           "--", "a"])  # (gpuq profile has no --tb)
 
+    def test_the_section_of_a_keras_job(self):
+        # Keras's logs (tests/data/tb) in a job's --tb folder: a group for each of its folders.
+        metrics.note_source(6, "tbdir", os.path.join(FIXTURE, "keras"))
+        window = types.SimpleNamespace(prefs=dict(self.dialogs.PREFS_DEFAULTS), open_path=lambda p: None)
+        sec = self.training.TrainingSection(window, {"id": 6, "state": "done", "start_ts": T0 + 30.0,
+                                                     "end_ts": T0 + 90.0})
+        sec.curves.refresh()
+        sec._show(sec.curves.snapshot())
+        self.assertTrue(sec.get_visible())
+        summary = sec.sub.get_label()
+        self.assertTrue(summary.startswith("2 TensorBoard files · step 300 · updated "), summary)
+        self.assertEqual(sec.order, ["train", "validation"])
+        self.assertEqual({n: sorted(g.curves) for n, g in sec.groups.items()},
+                         {"train": sorted("train/" + t for t in KERAS_TAGS["train"]), "validation": []})
+        loss = sec.groups["train"].curves["train/epoch_loss"]
+        self.assertEqual(loss.card.title.get_label(), "epoch_loss")  # (under the group's name)
+        self.assertEqual((loss.data.steps, loss.data.raw),
+                         ([0, 1, 2], [v for _s, _w, v in KERAS_TAGS["train"]["epoch_loss"]]))
+        self.assertEqual(loss.chart._n(), 3)
+        # the Files list: each file, with the folder its tags go under
+        rows = []
+        row = sec.files_list.get_first_child()
+        while row is not None:
+            rows.append(row.get_first_child().get_next_sibling().get_last_child().get_label())
+            row = row.get_next_sibling()
+        self.assertEqual(rows, ["TensorBoard event file · tags shown under %s/ · 9 values" % run
+                                for run in ("train", "validation")])
+        sec.stop()
+
+    def test_the_smoothing_setting(self):
+        pref, fmt = self.training.smoothing_pref, self.training.fmt_weight
+        weights = (0.9, 0, -1, 2, "0.3", "x", None, math.nan)  # (the prefs file is the user's to edit)
+        self.assertEqual([pref({})] + [pref({"curve_smoothing": w}) for w in weights],
+                         [0.6, 0.9, 0.0, 0.0, curves.MAX_SMOOTHING, 0.3, 0.6, 0.6, 0.6])
+        self.assertEqual([fmt(w) for w in (0.6, 0.0, 0.95, 0.995, 0.999)], ["0.60", "0.00", "0.95", "0.995", "0.999"])
+
 
 REAL_EVENT_FILE = "/home/skytl/Documents/claude_factorio/runs/sim_od_s1/tb/events.out.tfevents.1796766804.TARDIS.932675.0"
 
@@ -1635,6 +1724,9 @@ class MetricsCli(ti.Base):
     def setUp(self):
         super().setUp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # gpuq reports event files by their real path. (On a Windows runner the temp folder
+        # is C:\Users\RUNNER~1\...: realpath() gives its long name.)
+        self.tmp = os.path.realpath(self.tmp)
         self.env.update(PYTHONIOENCODING="utf-8", COLUMNS="100")
         env = mock.patch.dict(os.environ, {"GPUQ_HOME": self.home})
         env.start()
@@ -1963,6 +2055,327 @@ class MetricsHelpers(unittest.TestCase):
         self.assertEqual(json.loads(text), data)
         self.assertIn('"points": [\n    [1, 2.5, null, -3e-05],\n    [2, null, true, 0]\n  ],', text)
         self.assertIn('"x": [1]', text)
+
+
+# ------------------------------------------------------------------- all together
+# tests/data/tb: event files written by the real torch SummaryWriter and tensorboard
+# (tests/data/make_tb_fixture.py, which says how). What they hold, as the generator writes it:
+
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "tb")
+T0 = 1765300000  # the epoch in the files' names, and the wall time of their first record
+
+# tb/torch/ and the folders its SummaryWriter adds: {folder: {tag: [(step, wall_time, value)]}}.
+# simple_value and new_style tensors hold float32, double_precision ones float64.
+TORCH_TAGS = {
+    "": {"loss/old": [(1, T0 + 1, f32(2.5)), (2, T0 + 2, f32(1.25)), (262144, T0 + 262144, f32(0.1))],
+         "loss/new": [(1, T0 + 1, f32(0.75)), (2, T0 + 2, f32(0.3))],
+         "lr": [(1, T0 + 1, 0.1), (2, T0 + 2, 3e-4)]},
+    "acc_train": {"acc": [(1, T0 + 1, f32(0.5)), (2, T0 + 2, f32(0.75))]},  # add_scalars("acc", {"train": ...})
+    "acc_val": {"acc": [(1, T0 + 1, f32(0.4)), (2, T0 + 2, f32(0.6))]},
+    "hp": {"score": [(2, T0, f32(0.875))]},  # the metric of add_hparams()
+}
+# The plugins they name: the histogram (old style: no plugin), text and hparams are not scalars.
+TORCH_PLUGINS = {
+    "": {"loss/new": "scalars", "lr": "scalars", "note/text_summary": "text"},
+    "acc_train": {},
+    "acc_val": {},
+    "hp": {"_hparams_/experiment": "hparams", "_hparams_/session_start_info": "hparams",
+           "_hparams_/session_end_info": "hparams"},
+}
+# tb/keras/train/ and validation/, as Keras writes them: one-element float32 tensors.
+KERAS_TAGS = {
+    "train": {"epoch_loss": [(0, T0 + 1, f32(0.9)), (1, T0 + 11, f32(0.6)), (2, T0 + 21, f32(0.45))],
+              "epoch_accuracy": [(0, T0 + 1, f32(0.5)), (1, T0 + 11, f32(0.7)), (2, T0 + 21, f32(0.8))],
+              "epoch_learning_rate": [(0, T0 + 1, f32(0.001)), (1, T0 + 11, f32(0.001)), (2, T0 + 21, f32(0.0005))]},
+    "validation": {"epoch_loss": [(0, T0 + 1, f32(1.0)), (1, T0 + 11, f32(0.7)), (2, T0 + 21, f32(0.55))],
+                   "epoch_accuracy": [(0, T0 + 1, f32(0.45)), (1, T0 + 11, f32(0.65)), (2, T0 + 21, f32(0.75))],
+                   "evaluation_loss_vs_iterations": [(100, T0 + 1, f32(1.0)), (200, T0 + 11, f32(0.7)),
+                                                     (300, T0 + 21, f32(0.55))]},
+}
+KERAS_PLUGINS = {  # the model and the histogram are not scalars; later values name no plugin
+    "train": {"keras": "graph_keras_model", "epoch_loss": "scalars", "dense/kernel/histogram": "histograms",
+              "epoch_accuracy": "scalars", "epoch_learning_rate": "scalars"},
+    "validation": {"epoch_loss": "scalars", "epoch_accuracy": "scalars", "evaluation_loss_vs_iterations": "scalars"},
+}
+
+
+def fixture_file(kind, folder):
+    """The event file of fixture folder tb/``kind``/``folder``."""
+    name = "events.out.tfevents.%d.fixture.1.0%s" % (T0, ".v2" if kind == "keras" else "")
+    return os.path.join(FIXTURE, kind, folder, name) if folder else os.path.join(FIXTURE, kind, name)
+
+
+def labelled(tags):
+    """{folder: {tag: [(step, wall, value)]}} -> {"folder/tag": [(step, value, wall)]}, as Curves.series()."""
+    return {(folder + "/" if folder else "") + tag: [(s, v, w) for s, w, v in pts]
+            for folder, by_tag in tags.items() for tag, pts in by_tag.items()}
+
+
+class TbFixture(ReaderBase):
+    """The reader on event files that the real torch and tensorboard wrote."""
+
+    def read(self, path):
+        """({tag: [(step, wall_time, value)]}, {tag: plugin}) of event file ``path``."""
+        plugins = {}
+        recs, off = curves.read_tb(path, 0, plugins)
+        self.assertEqual(off, os.path.getsize(path))
+        tags = {}
+        for tag, step, wall, value in recs:
+            tags.setdefault(tag, []).append((step, wall, value))
+        return tags, plugins
+
+    def test_summary_writer_files(self):
+        for folder, want in TORCH_TAGS.items():
+            self.assertEqual(self.read(fixture_file("torch", folder)), (want, TORCH_PLUGINS[folder]), folder)
+
+    def test_keras_files(self):
+        for run, want in KERAS_TAGS.items():
+            self.assertEqual(self.read(fixture_file("keras", run)), (want, KERAS_PLUGINS[run]), run)
+
+    def test_a_job_with_a_summary_writer_s_files(self):
+        # As the guard notes them: the files of the SummaryWriter, add_scalars() and add_hparams().
+        for folder in TORCH_TAGS:
+            metrics.note_source(3, "tb", fixture_file("torch", folder))
+        c = curves.Curves(3)
+        self.assertTrue(c.refresh())
+        want = labelled(TORCH_TAGS)
+        self.assertEqual(c.tags(), sorted(want))
+        self.assertEqual({tag: list(c.series(tag)) for tag in c.tags()}, want)
+        self.assertEqual(c.sources(), tuple(
+            curves.SourceState("tb", os.path.realpath(fixture_file("torch", f)), f, True, n)
+            for f, n in (("", 7), ("acc_train", 2), ("acc_val", 2), ("hp", 1))))
+        self.assertEqual(c.summary("loss/old"), curves.Summary(3, 1, 262144, f32(0.1), f32(0.1), 2.5))
+        self.assertEqual((c.last_step, c.last_wall), (262144, T0 + 262144))
+        self.assertFalse(c.refresh())
+
+    def test_a_job_with_a_keras_tb_folder(self):
+        metrics.note_source(4, "tbdir", os.path.join(FIXTURE, "keras"))
+        c = curves.Curves(4, T0 + 30.0)  # the files were made within the minute before it started
+        self.assertTrue(c.refresh())
+        want = labelled(KERAS_TAGS)
+        self.assertEqual(c.tags(), sorted(want))
+        self.assertEqual({tag: list(c.series(tag)) for tag in c.tags()}, want)
+        self.assertEqual(c.sources(), tuple(
+            curves.SourceState("tb", os.path.realpath(fixture_file("keras", run)), run, True, 9)
+            for run in ("train", "validation")))
+        self.assertEqual(c.summary("validation/epoch_loss"), curves.Summary(3, 0, 2, f32(0.55), f32(0.55), 1.0))
+        # Another job's files: made long before it started, or after it ended.
+        self.assertEqual(curves.job_sources(4, T0 + 61), [])
+        self.assertEqual(curves.job_sources(4, T0 - 600, T0 - 1), [])
+
+
+# A tensorboard EventFileWriter that writes real records (the encoder above), with an
+# add_scalar() that does what SummaryWriter's does.
+FAKE_TB_VALID = "import itertools, os, socket, struct, time\n\n\n" + "\n\n".join(
+    inspect.getsource(f) for f in (_crc32c_table, crc32c, masked_crc, tfrecord, pb_varint, pb_key, pb_int, pb_bytes,
+                                   pb_double, pb_float, event, simple)
+) + textwrap.dedent(
+    """
+
+    CRC32C_TABLE = _crc32c_table()
+    FILE_VERSION = pb_double(1, 1.0) + pb_bytes(3, "brain.Event:2")
+    _uid = itertools.count()
+
+
+    class EventFileWriter:
+        def __init__(self, logdir, max_queue_size=10, flush_secs=120, filename_suffix=""):
+            self._logdir = logdir
+            os.makedirs(logdir, exist_ok=True)
+            self._file_name = os.path.join(logdir, "events.out.tfevents.%010d.%s.%s.%s" % (
+                time.time(), socket.gethostname(), os.getpid(), next(_uid))) + filename_suffix
+            self._f = open(self._file_name, "wb")
+            self._f.write(tfrecord(FILE_VERSION))
+            self._f.flush()
+
+        def add_scalar(self, tag, value, step, wall):
+            self._f.write(tfrecord(event(step, wall, simple(tag, value))))
+            self._f.flush()
+
+        def close(self):
+            self._f.close()
+    """
+)
+
+
+class EndToEnd(CurvesBase):
+    """A job's curves from its program to `gpuq metrics`: the guard notes the files its
+    writers open, ``log()`` writes its own, ``--tb`` names a folder, and gpuq reads them all.
+    Real `gpuq run` jobs (and one the guard queues) in a scratch queue."""
+
+    def setUp(self):
+        super().setUp()
+        self.use_fake("valid", "tensorboard.summary.writer.event_file_writer", FAKE_TB_VALID)
+
+    def run_job(self, name, *args):
+        r = self.gpuq("run", "--name", name, "--vram", "1G", "--util", "10", "--time", "1m", *args, cwd=self.work)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r, self.jobs()[-1]
+
+    def test_a_writer_and_log_in_a_gpuq_run_job(self):
+        prog = self.program(
+            """
+            import os
+            from tensorboard.summary.writer.event_file_writer import EventFileWriter
+            from gpuq import metrics
+            w = EventFileWriter("logs/run")
+            for step in (1, 2, 3):
+                w.add_scalar("loss/entropy", 2.0 - 0.5 * step, step, 1000.0 + step)
+                metrics.log(step, {"loss/kl": step / 100}, lr=0.001 * step)
+            w.close()
+            print(os.getpid())
+            """
+        )
+        t0 = time.time()
+        r, job = self.run_job("e2e", "--", sys.executable, prog)
+        t1 = time.time()
+        pid = int(r.stdout)
+        (line,) = self.sources(job["id"])
+        self.assertEqual((line["kind"], line["pid"]), ("tb", pid))
+
+        got = self.metrics_json(job["id"], "*", "--max-points", "0")
+        self.assertEqual(got["job"], {k: job[k] for k in ("id", "name", "state", "start_ts", "end_ts")})
+        self.assertEqual((got["job"]["state"], got["last_step"]), ("done", 3))
+        jsonl = os.path.join(self.home, "metrics", "%d.%d.jsonl" % (job["id"], pid))
+        self.assertEqual([(s["kind"], os.path.realpath(s["path"]), s["label"], s["exists"], s["points"])
+                          for s in got["sources"]],
+                         [("tb", os.path.realpath(line["path"]), "", True, 3),
+                          ("jsonl", os.path.realpath(jsonl), "", True, 6)])
+        pts = self.points(got)
+        self.assertEqual(list(pts), ["loss/entropy", "loss/kl", "lr"])  # the app's order: loss/, then the others
+        self.assertEqual(pts["loss/entropy"], [[1, 1.5, 1001.0], [2, 1.0, 1002.0], [3, 0.5, 1003.0]])
+        for tag, value in (("loss/kl", lambda s: s / 100), ("lr", lambda s: 0.001 * s)):
+            self.assertEqual([p[:2] for p in pts[tag]], [[s, value(s)] for s in (1, 2, 3)], tag)
+            self.assertTrue(all(t0 - 1 <= p[2] <= t1 + 1 for p in pts[tag]), pts[tag])  # when log() was called
+        self.assertEqual(got["tags"]["loss/entropy"], {"count": 3, "first_step": 1, "last_step": 3, "last": 0.5,
+                                                       "min": 0.5, "max": 1.5, "points": pts["loss/entropy"]})
+        # The table, as people see it.
+        r = self.gpuq("metrics", str(job["id"]))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertTrue(r.stdout.startswith("job %d e2e (done) · 1 TensorBoard file · 1 gpuq.metrics file · step 3 · "
+                                            "updated " % job["id"]), r.stdout)
+        self.assertEqual(MetricsCli.rows(r.stdout), [
+            ["TAG", "POINTS", "STEPS", "LAST", "MIN", "MAX"],
+            ["loss/entropy", "3", "1–3", "0.5", "0.5", "1.5"],
+            ["loss/kl", "3", "1–3", "0.03", "0.01", "0.03"],
+            ["lr", "3", "1–3", "0.003", "0.001", "0.003"],
+        ])
+
+    def test_keras_logs_in_a_tb_folder(self):
+        prog = self.program(
+            """
+            import glob, os, shutil, sys, time
+            src, dst = sys.argv[1:]
+            for run in ("train", "validation"):  # as Keras writes them: a folder each, the epoch of now in the name
+                (f,) = glob.glob(os.path.join(src, run, "events.out.tfevents.*"))
+                os.makedirs(os.path.join(dst, run))
+                name = "events.out.tfevents.%d.host.%d.0.v2" % (time.time(), os.getpid())
+                shutil.copyfile(f, os.path.join(dst, run, name))
+            """
+        )
+        _r, job = self.run_job("keras", "--tb", "tb", "--", sys.executable, prog, os.path.join(FIXTURE, "keras"), "tb")
+        tb = os.path.realpath(os.path.join(self.work, "tb"))
+        self.assertEqual([(s["kind"], os.path.realpath(s["path"])) for s in self.sources(job["id"])], [("tbdir", tb)])
+
+        got = self.metrics_json(job["id"], "*", "--max-points", "0")
+        self.assertEqual([(s["kind"], os.path.dirname(s["path"]), s["label"], s["points"]) for s in got["sources"]],
+                         [("tb", os.path.join(tb, run), run, 9) for run in ("train", "validation")])
+        want = {tag: [list(p) for p in pts] for tag, pts in labelled(KERAS_TAGS).items()}
+        self.assertEqual(list(self.points(got)), sorted(want))  # a group for each folder
+        self.assertEqual(self.points(got), want)
+        r = self.gpuq("metrics", str(job["id"]), "epoch_loss")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual([row[:5] for row in MetricsCli.rows(r.stdout)], [
+            ["TAG", "STEPS", "LAST", "MIN", "MAX"],
+            ["train/epoch_loss", "0–2", "0.45", "0.45", "0.9"],
+            ["validation/epoch_loss", "0–2", "0.55", "0.55", "1"],
+        ])
+
+    def test_a_writer_and_log_before_the_guard_queues_the_program(self):
+        code = """
+            import json, os
+            from tensorboard.summary.writer.event_file_writer import EventFileWriter
+            from gpuq import metrics
+            w = EventFileWriter("logs")
+            w.add_scalar("x", 1.0, 1, 1001.0)
+            metrics.log(1, y=1.0)  # not in a job yet: dropped
+            import torch
+            torch.cuda._lazy_init()  # the guard queues this program as a new job here
+            w.add_scalar("x", 2.0, 2, 1002.0)
+            metrics.log(2, y=2.0)
+            w.close()
+            print(json.dumps({"job": os.environ.get("GPUQ_JOB_ID"), "pid": os.getpid(),
+                              "file": os.path.abspath(w._file_name)}))
+        """
+        r = self.py(code)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        (job,) = self.jobs()
+        self.assertEqual((job["source"], str(job["id"]), job["state"]), ("guard", out["job"], "done"))
+        self.assertEqual([(s["path"], s["pid"]) for s in self.sources(job["id"])], [(out["file"], out["pid"])])
+        got = self.metrics_json(job["id"], "*", "--max-points", "0")
+        self.assertEqual([(s["kind"], s["points"]) for s in got["sources"]], [("tb", 2), ("jsonl", 1)])
+        pts = self.points(got)
+        self.assertEqual(pts["x"], [[1, 1.0, 1001.0], [2, 2.0, 1002.0]])  # the file's, from before the job too
+        self.assertEqual([p[:2] for p in pts["y"]], [[2, 2.0]])
+
+
+def _torch_python():
+    """A Python that has torch and tensorboard: this one, else $GPUQ_TEST_TORCH_PYTHON."""
+    if importlib.util.find_spec("torch") is not None and importlib.util.find_spec("tensorboard") is not None:
+        return sys.executable
+    path = os.environ.get("GPUQ_TEST_TORCH_PYTHON")
+    return path if path and os.path.isfile(path) else None
+
+
+TORCH_PYTHON = _torch_python()
+
+
+@unittest.skipUnless(TORCH_PYTHON, "no torch and tensorboard (GPUQ_TEST_TORCH_PYTHON can name a Python that has them)")
+class RealTorch(CurvesBase):
+    """A `gpuq run` job that logs with the real ``torch.utils.tensorboard.SummaryWriter``, its
+    curves read back with `gpuq metrics`. It needs torch and tensorboard: in the Python that
+    runs the tests, or in the one the environment variable GPUQ_TEST_TORCH_PYTHON names::
+
+        GPUQ_TEST_TORCH_PYTHON=~/venv/bin/python python3 -m unittest tests.test_curves.RealTorch
+
+    Skipped without them (in CI). CPU only: the program runs with CUDA hidden."""
+
+    def test_summary_writer(self):
+        self.env.update(PYTHONPATH=ti.PYHOOK, CUDA_VISIBLE_DEVICES="")  # the guard, the real torch and tensorboard
+        prog = self.program(
+            """
+            import torch
+            from torch.utils.tensorboard import SummaryWriter
+            w = SummaryWriter("runs/real")
+            for step, (old, new, lr) in enumerate([(2.5, 0.75, 0.1), (1.25, 0.3, 3e-4)], 1):
+                wall = 1000.0 + step
+                w.add_scalar("loss/old", old, step, walltime=wall)
+                w.add_scalar("loss/new", new, step, walltime=wall, new_style=True)
+                w.add_scalar("lr", lr, step, walltime=wall, new_style=True, double_precision=True)
+                w.add_scalars("acc", {"train": 0.5 * step, "val": 0.4 * step}, step, walltime=wall)
+            w.add_histogram("weights", torch.arange(4.0), 2)
+            w.add_text("note", "hello", 2)
+            w.close()
+            """
+        )
+        r = self.gpuq("run", "--name", "torch", "--vram", "1G", "--util", "10", "--time", "5m", "--",
+                      TORCH_PYTHON, prog, cwd=self.work)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        jid = self.jobs()[0]["id"]
+        runs = os.path.realpath(os.path.join(self.work, "runs", "real"))
+        folders = [runs, os.path.join(runs, "acc_train"), os.path.join(runs, "acc_val")]
+        self.assertEqual([os.path.dirname(os.path.realpath(s["path"])) for s in self.sources(jid)], folders)
+        got = self.metrics_json(jid, "*", "--max-points", "0")
+        self.assertEqual([(s["label"], s["points"]) for s in got["sources"]],
+                         [("", 6), ("acc_train", 2), ("acc_val", 2)])
+        self.assertEqual(self.points(got), {
+            "acc_train/acc": [[1, 0.5, 1001.0], [2, 1.0, 1002.0]],
+            "acc_val/acc": [[1, f32(0.4), 1001.0], [2, f32(0.8), 1002.0]],
+            "loss/new": [[1, 0.75, 1001.0], [2, f32(0.3), 1002.0]],
+            "loss/old": [[1, 2.5, 1001.0], [2, 1.25, 1002.0]],
+            "lr": [[1, 0.1, 1001.0], [2, 3e-4, 1002.0]],  # double_precision: as it was
+        })
+        self.assertEqual(list(got["tags"]), ["acc_train/acc", "acc_val/acc", "loss/new", "loss/old", "lr"])
 
 
 if __name__ == "__main__":
