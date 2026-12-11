@@ -12,7 +12,7 @@ import time
 from typing import List, Optional, Tuple
 
 from . import __version__, config
-from .client import Queue, QueueError
+from .client import ENERGY_MAX_W, Queue, QueueError
 from .energy import fmt_cost, fmt_energy, fmt_energy_cost
 from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
 
@@ -192,6 +192,8 @@ def cmd_history(a, _cmd) -> int:
 
 def cmd_energy(a, _cmd) -> int:
     q = Queue()
+    if a.repair:
+        return _repair_energy(q, a.dry_run)
     q.schedule_pass()  # count the energy up to now
     st = q.energy_summary()
     rows = q.energy_days(a.days)
@@ -215,6 +217,32 @@ def cmd_energy(a, _cmd) -> int:
                                            fmt_cost(t["gpu_j"], st) if priced else ""))
     if not priced:
         print("\nSet your electricity price to see costs: gpuq config energy_price=0.15 currency=$")
+    return 0
+
+
+def _repair_energy(q: Queue, dry_run: bool) -> int:
+    """`gpuq energy --repair`: rebuild the hours that hold more than the GPU can draw."""
+    from . import energy_repair
+    from .energy import fmt_energy
+
+    snap = q.probe.snapshot()
+    max_w = snap.power_limit_w if snap.power_limit_w and snap.power_limit_w > 0 else ENERGY_MAX_W
+    with q.db.tx() as c:
+        out = energy_repair.repair(c, max_w, dry_run=dry_run)
+    if not out["hours"]:
+        print("Every hour holds no more than the GPU can draw at %d W: nothing to repair." % round(max_w))
+        return 0
+    verb = "would be" if dry_run else "were"
+    print("%d hour%s held more than the GPU can draw at %d W; they %s rebuilt from gpuq's samples%s:" % (
+        len(out["hours"]), "" if len(out["hours"]) == 1 else "s", round(max_w), verb,
+        " (power model scaled %.2fx to the hours counted right)" % out["scale"] if out["scale"] else ""))
+    for day, old, new in out["days"]:
+        print("  %s  %s -> %s" % (day, fmt_energy(old), fmt_energy(new)))
+    changed = [(j, o, n) for j, o, n in out["jobs"] if abs((o or 0) - n) >= 1800]  # (half a Wh)
+    if changed:
+        print("and the energy of %d job%s that ran in them: %s" % (
+            len(changed), "" if len(changed) == 1 else "s",
+            ", ".join("%d %s -> %s" % (j, fmt_energy(o), fmt_energy(n)) for j, o, n in changed)))
     return 0
 
 
@@ -771,6 +799,11 @@ def build_parser() -> argparse.ArgumentParser:
                                     "board alone, measured while the app is open or jobs are queued.")
     en.add_argument("--days", type=int, default=14)
     en.add_argument("--json", action="store_true")
+    en.add_argument("--repair", action="store_true",
+                    help="rebuild hours that hold more than the GPU can draw (a gpuq up to 0.1.0rc3 could add "
+                         "its whole energy counter), their days, and the energy of the jobs that ran in them, "
+                         "from gpuq's samples. gpuq does this on its own too, as it counts")
+    en.add_argument("--dry-run", action="store_true", help="with --repair: say what would change, change nothing")
     en.set_defaults(fn=cmd_energy)
 
     pf = sub.add_parser("profiles", help="stored profiles and their recommendations")

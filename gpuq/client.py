@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
-from . import config, procs
+from . import config, energy_repair, procs
 from .db import DB
 from .energy import day_of, day_start, hour_start, split_days, split_hours
 from .nvml import GpuSnapshot, get_probe
@@ -242,6 +242,11 @@ def _account_energy(c: sqlite3.Connection, snap: GpuSnapshot, running: List[sqli
     for hour, frac in split_hours(last_ts, now):
         _add_hour(c, hour, joules * frac, to_jobs * frac)
     _hours_follow_day(c, now)
+    # A gpuq process from before this fix, still running, can still add a whole counter: an
+    # hour holding more than the card can draw is rebuilt from the samples (energy_repair).
+    if c.execute("SELECT 1 FROM energy_hours WHERE gpu_j > ? LIMIT 1",
+                 (max_w * 3600 * energy_repair.IMPOSSIBLE,)).fetchone():
+        energy_repair.repair(c, max_w)
     c.execute("DELETE FROM energy_hours WHERE hour < ?", (now - ENERGY_HOURS_KEEP_S,))
 
 
