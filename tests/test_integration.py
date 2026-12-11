@@ -1193,6 +1193,126 @@ class Energy(Base):
             self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
             q.db.close()
 
+    def test_a_reading_stamped_later_but_read_earlier_is_not_a_counter_restart(self):
+        # Two clients read the GPU at almost the same moment, outside the lock: the one whose
+        # counter is a little lower can carry the later time and be counted second. That is
+        # no driver restart: counting it as one added the whole counter (megajoules) each time.
+        from unittest import mock
+
+        from gpuq import client
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=9_000_000_000, power_limit_w=220)  # 9 MJ since the driver loaded
+            q = self.queue()
+            q.schedule_pass()
+            self.gpu(energy_mj=9_000_360_000, power_limit_w=220)
+            self.next_tick()
+            q.schedule_pass()  # 360 J
+            late = q.probe.snapshot()
+            late.energy_mj, late.ts = 9_000_359_990, time.time() + 0.01
+            with q.db.tx() as c:
+                client._account_energy(c, late, [], {})
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 360, delta=1)
+            self.gpu(energy_mj=9_000_720_000, power_limit_w=220)
+            self.next_tick()
+            q.schedule_pass()  # counted from the last reading counted, not from the stale one
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
+            self.gpu(energy_mj=10_000_000, power_limit_w=220)  # a real restart (far below): counted from 0
+            self.next_tick()
+            q.schedule_pass()
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720 + 10_000, delta=1)
+            q.db.close()
+
+    def test_no_pass_counts_more_than_the_gpu_can_draw(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=1_000_000, power_limit_w=200)
+            q = self.queue()
+            q.schedule_pass()
+            self.gpu(energy_mj=1_000_000 + 50_000_000_000, power_limit_w=200)  # 50 MJ in a moment: impossible
+            self.next_tick()
+            q.schedule_pass()
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 1.5 * 200 * 60, delta=1)
+            q.db.close()
+
+    def stage_bad_hours(self, q):
+        """Two hours a gpuq up to rc3 filled with whole counters, and a job that ran in both:
+        hour ``h`` (two hours ago) has the GPU's power samples (10 W idle, 210 W busy, half
+        the time each: 396 kJ); hour ``old`` (three days ago) has only the job's GPU-Util
+        samples (50 %: 10 + 2 W/% * 50 = 110 W by the model fitted on the power samples)."""
+        from gpuq.energy import day_of, hour_start
+
+        now = time.time()
+        h, old = hour_start(now) - 7200, hour_start(now - 3 * 86400)
+        jid = q.submit(name="t", cmd="x", source="run", vram_mb=1024, util=50, time_s=60, exclusive=False)
+        with q.db.tx() as c:
+            c.executemany("INSERT INTO gpu_samples (ts, util, used_mb, queued_mb, temp_c, power_w) VALUES (?,?,0,0,40,?)",
+                          [(h + t, 100 if (t // 5) % 2 else 0, 210.0 if (t // 5) % 2 else 10.0) for t in range(0, 3600, 5)])
+            c.execute("UPDATE jobs SET state='done', start_ts=?, end_ts=?, energy_j=? WHERE id=?",
+                      (old, h + 3600, 90e6, jid))
+            for start in (old, h):
+                c.executemany("INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util) VALUES (?,?,1024,50,50)",
+                              [(jid, start + t) for t in range(0, 3600, 2)])
+                c.execute("INSERT INTO energy_hours (hour, gpu_j, jobs_j) VALUES (?, 45e6, 44e6)", (start,))
+                c.execute("INSERT INTO energy_days (day, gpu_j, jobs_j) VALUES (?, 45.5e6, 44e6)"
+                          " ON CONFLICT(day) DO UPDATE SET gpu_j = gpu_j + 45.5e6, jobs_j = jobs_j + 44e6", (day_of(start),))
+        return jid, h, old
+
+    def test_hours_holding_more_than_the_gpu_can_draw_are_rebuilt_from_the_samples(self):
+        from unittest import mock
+
+        from gpuq import energy_repair
+        from gpuq.energy import day_of
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(power_limit_w=220)
+            q = self.queue()
+            jid, h, old = self.stage_bad_hours(q)
+            env = dict(self.env, GPUQ_FAKE_GPU="@" + self.fake)
+            r = subprocess.run(GPUQ + ["energy", "--repair", "--dry-run"], env=env, capture_output=True, text=True,
+                               timeout=60)
+            self.assertIn("2 hours held more than the GPU can draw at 220 W; they would be rebuilt", r.stdout)
+            self.assertIn("%s  12.6 kWh -> 249 Wh" % day_of(h), r.stdout)  # (the day's other 0.5 MJ stays)
+            self.assertEqual(q.db.conn.execute("SELECT gpu_j FROM energy_hours WHERE hour=?", (h,)).fetchone()[0], 45e6)
+            with q.db.tx() as c:
+                out = energy_repair.repair(c, 220.0)
+            hours = dict(q.db.conn.execute("SELECT hour, gpu_j FROM energy_hours").fetchall())
+            self.assertAlmostEqual(hours[h], 396e3, delta=2e3)  # the power samples
+            self.assertAlmostEqual(hours[old], 396e3, delta=2e3)  # the model, from the job's GPU-Util
+            self.assertAlmostEqual(out["scale"], 1.0)  # (no hour counted right to scale it to)
+            days = dict(q.db.conn.execute("SELECT day, gpu_j FROM energy_days").fetchall())
+            self.assertAlmostEqual(days[day_of(h)], 0.5e6 + 396e3, delta=2e3)  # what else the day held stays
+            # the job: the whole of both hours (it was alone), not the counters
+            self.assertAlmostEqual(self.energy(q, jid), 2 * 396e3, delta=5e3)
+            r = subprocess.run(GPUQ + ["energy", "--repair"], env=env, capture_output=True, text=True, timeout=60)
+            self.assertIn("nothing to repair", r.stdout)
+            q.db.close()
+
+    def test_a_whole_counter_added_by_an_older_gpuq_is_taken_back_as_energy_is_counted(self):
+        from unittest import mock
+
+        from gpuq.energy import day_of, hour_start
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=9_000_000_000, power_limit_w=220, power_w=30)
+            q = self.queue()
+            q.schedule_pass()
+            now = time.time()
+            with q.db.tx() as c:  # what a gpuq up to rc3, still running, adds: the whole counter
+                c.execute("INSERT INTO energy_hours (hour, gpu_j, jobs_j) VALUES (?, 9e6, 0) ON CONFLICT(hour)"
+                          " DO UPDATE SET gpu_j = gpu_j + 9e6", (hour_start(now),))
+                c.execute("INSERT INTO energy_days (day, gpu_j, jobs_j) VALUES (?, 9e6, 0) ON CONFLICT(day)"
+                          " DO UPDATE SET gpu_j = gpu_j + 9e6", (day_of(now),))
+            self.gpu(energy_mj=9_000_036_000, power_limit_w=220, power_w=30)
+            self.next_tick()
+            q.schedule_pass()
+            hour = q.db.conn.execute("SELECT gpu_j FROM energy_hours WHERE hour=?", (hour_start(now),)).fetchone()[0]
+            day = q.db.conn.execute("SELECT gpu_j FROM energy_days WHERE day=?", (day_of(now),)).fetchone()[0]
+            self.assertLess(hour, 220 * 3600)
+            self.assertAlmostEqual(day, hour, delta=1)
+            q.db.close()
+
     def test_energy_is_kept_per_hour_too_and_hours_add_up_to_the_day(self):
         from unittest import mock
 
