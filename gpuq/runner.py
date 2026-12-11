@@ -23,7 +23,7 @@ from .client import SAMPLE_EVERY_S, Queue, QueueError, drop_spec, load_spec, log
 from .awake import hold as hold_awake
 from .energy import fmt_energy_cost
 from .nvml import Probe
-from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb
+from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb, fmt_temp
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
@@ -837,7 +837,7 @@ def format_profile(res: ProfileResult) -> str:
         L.append("  GPU saturation  -")
     therm = []
     if res.max_temp_c is not None:
-        therm.append("max %d°C" % res.max_temp_c)
+        therm.append("max %s" % fmt_temp(res.max_temp_c, space=""))
     if res.max_power_w is not None:
         therm.append("max %.0f W / %.0f W" % (res.max_power_w, res.power_limit_w or 0))
     if therm:

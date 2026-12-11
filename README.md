@@ -156,7 +156,7 @@ together with everything running:
 * **Count**: `running < max_running` (4).
 * **Exclusive**: nothing runs next to an exclusive job (the default when there
   are no estimates).
-* **Thermal**: at or above `max_temp_c` (83 °C) no *additional* job starts
+* **Thermal**: at or above `max_temp_c` (83 °C, 181 °F) no *additional* job starts
   next to running ones.
 
 **Order**: each waiting job has a position. A new job goes after the waiting

@@ -17,7 +17,7 @@ from typing import List, Optional, Tuple
 from . import __version__, config
 from .client import ENERGY_MAX_W, Queue, QueueError
 from .energy import fmt_cost, fmt_energy, fmt_energy_cost
-from .units import fmt_dur, fmt_mb, parse_duration_s, parse_size_mb, parse_util
+from .units import fmt_dur, fmt_mb, fmt_temp, parse_duration_s, parse_size_mb, parse_util
 
 # realpath: with pyhook on PYTHONPATH this module is imported via the pyhook/gpuq symlink.
 # Frozen (the Windows build): gpuq.exe, gpuq-gui.exe, the plain-source package (for the
@@ -93,7 +93,7 @@ def _render_status(st: dict) -> str:
     if g["util"] is not None:
         line += "  util %d%%" % g["util"]
     if g["temp_c"] is not None:
-        line += "  %d°C" % g["temp_c"]
+        line += "  %s" % fmt_temp(g["temp_c"], space="")
     if g["power_w"] is not None:
         line += "  %.0f/%.0fW" % (g["power_w"], g["power_limit_w"] or 0)
     if g["throttle"]:
@@ -101,8 +101,9 @@ def _render_status(st: dict) -> str:
     L.append(line)
     if g.get("probe_error"):
         L.append("  probe: %s (source=%s)" % (g["probe_error"], g["source"]))
-    L.append("policy: headroom %s, util cap %d%%, max %d jobs, no new co-runners >= %s°C, backfill %s"
-             % (fmt_mb(pol["headroom_mb"]), pol["util_cap"], pol["max_running"], pol["max_temp_c"],
+    L.append("policy: headroom %s, util cap %d%%, max %d jobs, no new co-runners >= %s, backfill %s"
+             % (fmt_mb(pol["headroom_mb"]), pol["util_cap"], pol["max_running"],
+                "-" if pol["max_temp_c"] is None else fmt_temp(pol["max_temp_c"], space=""),
                 "on" if pol["backfill"] else "off"))
     en = st.get("energy") or {}
     if en.get("since"):

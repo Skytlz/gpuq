@@ -5,7 +5,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gpuq.scheduler import JobView, Policy, order, plan, shadow_time, simulate  # noqa: E402
-from gpuq.units import parse_duration_s, parse_size_mb, parse_util  # noqa: E402
+from gpuq.units import fmt_temp, parse_duration_s, parse_size_mb, parse_util  # noqa: E402
 
 TOTAL, EXTERNAL = 12288, 1536  # 12 GiB card, desktop uses 1.5 GiB
 POL = Policy(headroom_mb=512, util_cap=100, max_running=4, max_temp_c=83, backfill=True)
@@ -41,6 +41,12 @@ class Units(unittest.TestCase):
         self.assertEqual(parse_duration_s("90"), 90)
         with self.assertRaises(ValueError):
             parse_duration_s("soon")
+
+    def test_temperatures_show_fahrenheit_too(self):
+        self.assertEqual(fmt_temp(40), "40 °C (104 °F)")
+        self.assertEqual(fmt_temp(83, space=""), "83°C (181°F)")  # 181.4
+        self.assertEqual(fmt_temp(64.6), "65 °C (148 °F)")  # 148.28: each from the reading, not the other
+        self.assertEqual(fmt_temp(None), "-")
 
     def test_util(self):
         self.assertEqual(parse_util("60%"), 60)

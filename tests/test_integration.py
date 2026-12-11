@@ -879,7 +879,7 @@ class Paths(Base):
                 enc = cli.pipe_encoding()
             finally:
                 os.environ.update(saved)
-        self.assertIn("40\u00b0C", out.decode(enc), out)
+        self.assertIn("40\u00b0C (104\u00b0F)", out.decode(enc), out)
 
     def test_repo_path_resolves_through_pyhook_symlink(self):
         # With pyhook on PYTHONPATH, sitecustomize imports gpuq via the pyhook/gpuq symlink

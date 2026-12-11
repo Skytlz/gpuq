@@ -1,4 +1,4 @@
-"""Parsing and formatting of sizes (MiB), durations (s) and utilization (%)."""
+"""Parsing and formatting of sizes (MiB), durations (s), utilization (%) and temperatures."""
 
 from __future__ import annotations
 
@@ -68,6 +68,17 @@ def fmt_dur(s: Optional[Number]) -> str:
     if s >= 60:
         return "%dm%02ds" % (s // 60, s % 60)
     return "%ds" % s
+
+
+def c_to_f(c: Number) -> int:
+    return int(round(float(c) * 9 / 5 + 32))
+
+
+def fmt_temp(c: Optional[Number], space: str = " ") -> str:
+    """Celsius, then Fahrenheit: 40 -> '40 °C (104 °F)'; ``space=""`` gives '40°C (104°F)'."""
+    if c is None:
+        return "-"
+    return "%d%s°C (%d%s°F)" % (round(c), space, c_to_f(c), space)
 
 
 def flag_size(mb: int) -> str:
