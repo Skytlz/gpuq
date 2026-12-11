@@ -1193,6 +1193,49 @@ class Energy(Base):
             self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
             q.db.close()
 
+    def test_a_reading_stamped_later_but_read_earlier_is_not_a_counter_restart(self):
+        # Two clients read the GPU at almost the same moment, outside the lock: the one whose
+        # counter is a little lower can carry the later time and be counted second. That is
+        # no driver restart: counting it as one added the whole counter (megajoules) each time.
+        from unittest import mock
+
+        from gpuq import client
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=9_000_000_000, power_limit_w=220)  # 9 MJ since the driver loaded
+            q = self.queue()
+            q.schedule_pass()
+            self.gpu(energy_mj=9_000_360_000, power_limit_w=220)
+            self.next_tick()
+            q.schedule_pass()  # 360 J
+            late = q.probe.snapshot()
+            late.energy_mj, late.ts = 9_000_359_990, time.time() + 0.01
+            with q.db.tx() as c:
+                client._account_energy(c, late, [], {})
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 360, delta=1)
+            self.gpu(energy_mj=9_000_720_000, power_limit_w=220)
+            self.next_tick()
+            q.schedule_pass()  # counted from the last reading counted, not from the stale one
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720, delta=1)
+            self.gpu(energy_mj=10_000_000, power_limit_w=220)  # a real restart (far below): counted from 0
+            self.next_tick()
+            q.schedule_pass()
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 720 + 10_000, delta=1)
+            q.db.close()
+
+    def test_no_pass_counts_more_than_the_gpu_can_draw(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(energy_mj=1_000_000, power_limit_w=200)
+            q = self.queue()
+            q.schedule_pass()
+            self.gpu(energy_mj=1_000_000 + 50_000_000_000, power_limit_w=200)  # 50 MJ in a moment: impossible
+            self.next_tick()
+            q.schedule_pass()
+            self.assertAlmostEqual(q.energy_summary()["total"]["gpu_j"], 1.5 * 200 * 60, delta=1)
+            q.db.close()
+
     def test_energy_is_kept_per_hour_too_and_hours_add_up_to_the_day(self):
         from unittest import mock
 

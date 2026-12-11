@@ -173,6 +173,8 @@ GPU_SAMPLE_KEEP_S = 25 * 3600     # a full 24 h window, and some
 
 
 ENERGY_GAP_S = 30.0  # without an energy counter, power is integrated over gaps up to this long only
+ENERGY_STALE_S = 5.0  # a counter this many seconds' worth of power below the last one counted: an older reading
+ENERGY_MAX_W = 1000.0  # the most power a GPU is taken to draw when it doesn't report its limit
 ENERGY_HOURS_KEEP_S = 32 * 86400
 
 
@@ -185,18 +187,27 @@ def _account_energy(c: sqlite3.Connection, snap: GpuSnapshot, running: List[sqli
     covers any gap; it restarts with the driver (a reboot), and then counts from there.
     Without a counter, the power reading is integrated over short gaps only. Jobs running
     together split the energy by ``weights`` (their SM %), equally when there are none;
-    each gets only the part of the span since it started.
+    each gets only the part of the span since it started. No pass counts more than the GPU
+    could draw at its power limit (or ENERGY_MAX_W) over the span, or over a minute.
+
+    Clients read the GPU outside the lock, so readings can be counted out of order: one
+    that is older than the last one counted, by its time or by its counter, is ignored.
+    (A counter a little below the last one is such a reading, not a restart: counting it as
+    a restart added the whole counter, megajoules, each time.)
     """
     now = snap.ts
     last_ts = _qs_get(c, "energy_ts")
     last_ts = float(last_ts) if last_ts else None
     if last_ts is not None and now <= last_ts:
-        return  # read before another client's newer reading was counted (the GPU is read outside the lock)
+        return  # read before another client's newer reading was counted
+    max_w = snap.power_limit_w if snap.power_limit_w and snap.power_limit_w > 0 else ENERGY_MAX_W
     last_e = _qs_get(c, "energy_mj")
     joules = 0.0
     if snap.energy_mj is not None:
         if last_e is not None and last_ts is not None:
             diff = snap.energy_mj - int(last_e)
+            if diff < 0 and -diff <= max_w * ENERGY_STALE_S * 1000:
+                return  # read before the last one counted, though stamped later
             joules = (diff if diff >= 0 else snap.energy_mj) / 1000.0
         _qs_set(c, "energy_mj", str(snap.energy_mj))
     elif snap.power_w is not None:
@@ -209,6 +220,8 @@ def _account_energy(c: sqlite3.Connection, snap: GpuSnapshot, running: List[sqli
     if joules <= 0 or last_ts is None or now <= last_ts:
         return
     span = now - last_ts
+    # (a backstop: never megajoules again. The counter moves in steps, so short spans get a minute's room.)
+    joules = min(joules, 1.5 * max_w * max(span, 60.0))
     to_jobs = 0.0
     if running:
         w = {r["id"]: max(0.0, float(weights.get(r["id"]) or 0)) for r in running}

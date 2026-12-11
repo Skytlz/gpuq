@@ -235,8 +235,10 @@ class _Nvml:
             snap.power_limit_w = p.value / 1000.0
         energy = ctypes.c_ulonglong()
         fn = getattr(lib, "nvmlDeviceGetTotalEnergyConsumption", None)
-        if fn is not None and fn(h, ctypes.byref(energy)) == 0:
-            snap.energy_mj = int(energy.value)
+        if fn is not None:
+            now = time.time()
+            if fn(h, ctypes.byref(energy)) == 0:
+                snap.energy_mj, snap.ts = int(energy.value), now  # (stamped with the counter's reading)
         reasons = ctypes.c_ulonglong()
         fn = getattr(lib, "nvmlDeviceGetCurrentClocksEventReasons", None) or getattr(
             lib, "nvmlDeviceGetCurrentClocksThrottleReasons", None
