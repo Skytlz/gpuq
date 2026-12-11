@@ -1416,6 +1416,13 @@ class Launcher(unittest.TestCase):
         r = subprocess.run(GPUQ + ["--version"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(r.stdout.startswith("gpuq "), r.stdout)
+        # its own checkout's gpuq, loaded by its own guard, is kept (not imported again)
+        code = ("import sys, runpy, gpuq\nfirst = gpuq\nsys.argv = ['gpuq', '--version']\n"
+                "try:\n    runpy.run_path(%r, run_name='__main__')\nexcept SystemExit:\n    pass\n"
+                "print(sys.modules['gpuq'] is first)\n" % GPUQ[1])
+        r = subprocess.run([sys.executable, "-c", code], env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "pyhook")),
+                           cwd=tmp, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.splitlines()[-1:], ["True"], r.stdout + r.stderr)
         # (and the other checkout's launcher runs that one, as before)
         r = subprocess.run([sys.executable, "-c", "import gpuq.cli, sys; sys.exit(gpuq.cli.main())"], env=env,
                            capture_output=True, text=True, timeout=60)

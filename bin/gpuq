@@ -9,9 +9,14 @@ sys.path.insert(0, root)
 # which needn't be this one (a worktree, a second copy). This launcher runs its own. (The
 # guard it installed stays installed: it keeps its own module.)
 _loaded = getattr(sys.modules.get("gpuq"), "__file__", None)
-if _loaded and os.path.dirname(os.path.realpath(_loaded)) != os.path.join(root, "gpuq"):
-    for _name in [n for n in sys.modules if n == "gpuq" or n.startswith("gpuq.")]:
-        del sys.modules[_name]
+if _loaded:
+    try:  # (the same folder, however its path is spelled: a symlink, case, an 8.3 name)
+        _ours = os.path.samefile(os.path.dirname(_loaded), os.path.join(root, "gpuq"))
+    except OSError:
+        _ours = False
+    if not _ours:
+        for _name in [n for n in sys.modules if n == "gpuq" or n.startswith("gpuq.")]:
+            del sys.modules[_name]
 from gpuq.cli import main  # noqa: E402
 
 sys.exit(main())
