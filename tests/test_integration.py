@@ -1398,5 +1398,29 @@ class GuiHelpers(unittest.TestCase):
         self.assertEqual(w.gb(None), "—")
 
 
+class Launcher(unittest.TestCase):
+    def test_bin_gpuq_runs_its_own_checkout(self):
+        # The guard on PYTHONPATH imports gpuq as Python starts, from the installed checkout:
+        # bin/gpuq of another one (a worktree) must still run its own.
+        tmp = tempfile.mkdtemp(prefix="gpuq-test-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        other = os.path.join(tmp, "other")
+        os.makedirs(os.path.join(other, "gpuq"))
+        with open(os.path.join(other, "gpuq", "__init__.py"), "w") as f:
+            f.write("")
+        with open(os.path.join(other, "gpuq", "cli.py"), "w") as f:
+            f.write("def main():\n    print('the other checkout')\n    return 0\n")
+        with open(os.path.join(other, "sitecustomize.py"), "w") as f:
+            f.write("import gpuq.cli\n")
+        env = dict(os.environ, PYTHONPATH=other)
+        r = subprocess.run(GPUQ + ["--version"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("gpuq "), r.stdout)
+        # (and the other checkout's launcher runs that one, as before)
+        r = subprocess.run([sys.executable, "-c", "import gpuq.cli, sys; sys.exit(gpuq.cli.main())"], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, "the other checkout\n")
+
+
 if __name__ == "__main__":
     unittest.main()
