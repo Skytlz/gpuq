@@ -1565,8 +1565,12 @@ class TrainingGui(ReaderBase):
         window = types.SimpleNamespace(prefs=prefs, open_path=lambda p: None)
         sec = self.training.TrainingSection(window, {"id": 4, "state": "done", "start_ts": 1.0, "end_ts": 2.0})
         self.assertFalse(sec.controls.get_visible())  # (until the files are read)
+        found = []
+        sec.on_found = lambda: found.append(1)  # (the dialog moves the section above its usage charts)
         sec.curves.refresh()
         sec._show(sec.curves.snapshot())
+        sec._show(sec.curves.snapshot())
+        self.assertEqual(found, [1])
         self.assertTrue(sec.controls.get_visible())
         self.assertFalse(sec.empty.get_visible())
         self.assertEqual(sec.order, ["actions", "loss", ""])

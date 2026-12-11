@@ -125,6 +125,8 @@ class JobDetailsDialog(Adw.Dialog):
         box.append(self.no_samples)
         self.training = TrainingSection(window, job)
         box.append(self.training)
+        # A job with curves has them first, under the tiles; one without keeps the usage charts first.
+        self.training.on_found = lambda: box.reorder_child_after(self.training, tiles)
 
         group = Adw.PreferencesGroup(title="Details")
         j = job

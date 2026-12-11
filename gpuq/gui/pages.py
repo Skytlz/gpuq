@@ -636,8 +636,9 @@ class QueuePage(Gtk.Box):
         row.r_energy.set_visible(False)
         for r in (row.r_cmd, row.r_cwd, row.r_src, row.r_est, row.r_note, row.r_energy):
             row.add_row(r)
-        usage = Adw.ActionRow(title="Usage so far", subtitle="VRAM and GPU use over this job's run")
-        usage.add_suffix(_flat_button("power-profile-performance-symbolic", "Show usage",
+        usage = Adw.ActionRow(title="Usage and training so far",
+                              subtitle="VRAM and GPU use over this job's run, and its training curves")
+        usage.add_suffix(_flat_button("power-profile-performance-symbolic", "Show usage and training",
                                       lambda: self.window.show_job(row.job)))
         row.add_row(usage)
         row.r_log = Adw.ActionRow(title="Output log")
@@ -846,7 +847,7 @@ class LogPage(Gtk.Box):
         self.stack.add_named(self.empty, "empty")
         self.stack.set_vexpand(True)
         self.append(self.stack)
-        hint = label("Double-click a job (or press Enter) for its usage charts and output log.",
+        hint = label("Double-click a job (or press Enter) for its usage charts, training curves and output log.",
                      ["caption", "dim-label"], xalign=0.5, wrap=True)
         hint.set_justify(Gtk.Justification.CENTER)
         hint.set_margin_top(6)

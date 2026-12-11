@@ -143,6 +143,7 @@ class TrainingSection(Gtk.Box):
         self._sources = None
         self._timer = self._smooth_timer = 0
         self._busy = self._again = self._closed = self._syncing = False
+        self.on_found = None  # called once, when the job turns out to have curves
         self._update_visible(job)
 
         head = Gtk.Box(spacing=12)
@@ -294,6 +295,9 @@ class TrainingSection(Gtk.Box):
             set_text(self.sub, "No training curves recorded for this job.")
             self.note.set_visible(False)
             return
+        if self.on_found is not None:
+            found, self.on_found = self.on_found, None
+            found()
         set_text(self.sub, training_summary(sources, snap.last_step, snap.last_wall))
         if sources != self._sources:
             self._sources = sources
