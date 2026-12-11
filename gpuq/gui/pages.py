@@ -18,7 +18,7 @@ from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
 from .. import config  # noqa: E402
 from ..energy import (J_PER_KWH, day_slots, fmt_cost, fmt_energy, fmt_energy_cost, fmt_money,  # noqa: E402
                       fmt_money_fine, hour_slots, step_decimals)
-from ..units import flag_dur, flag_size  # noqa: E402
+from ..units import c_to_f, flag_dur, flag_size, fmt_temp  # noqa: E402
 from .charts import Bar, BarChart, Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
 from .timeseries import JobSpan, bucket_means  # noqa: E402
 from .widgets import (SOURCE, ChartCard, KeyedRows, StatTile, ago, detail_row, dur, gb, label,  # noqa: E402
@@ -149,8 +149,7 @@ class MonitorPage(Gtk.Box):
         self.c_util = TimeChart("GPU utilization over time", pct, y_range=(0, 100))
         self.c_vram = TimeChart("VRAM in use over time, queued jobs and other programs stacked",
                                 lambda v: "%g GB" % round(v, 1), stacked=True)
-        self.c_temp = TimeChart("GPU temperature over time", lambda v: "%d °C" % round(v), min_span=10,
-                                zero_based=False)
+        self.c_temp = TimeChart("GPU temperature over time", fmt_temp, min_span=10, zero_based=False)
         self.c_power = TimeChart("Power draw over time", lambda v: "%d W" % round(v))
         self.card_util = ChartCard("GPU utilization", self.c_util)
         self.card_vram = ChartCard("VRAM", self.c_vram, [
@@ -403,8 +402,8 @@ class MonitorPage(Gtk.Box):
             Series("Queued jobs", 0, list(zip(ts, (to_gb(r[3]) for r in rows))), fmt=lambda v: "%.1f GB" % v),
             Series("Not queued", 1, list(zip(ts, (to_gb(r[4]) for r in rows))), fmt=lambda v: "%.1f GB" % v),
         ])
-        self.c_temp.threshold = (hold, "new co-runners held at %d °C" % hold) if hold else None
-        self.c_temp.set_data([Series("Temperature", 0, col(5), fmt=lambda v: "%d °C" % round(v))])
+        self.c_temp.threshold = (hold, "new co-runners held at %s" % fmt_temp(hold)) if hold else None
+        self.c_temp.set_data([Series("Temperature", 0, col(5), fmt=fmt_temp)])
         if g["power_limit_w"]:
             self.c_power.y_range = (0, g["power_limit_w"] * 1.1)
             self.c_power.threshold = (g["power_limit_w"], "limit %d W" % round(g["power_limit_w"]))
@@ -475,8 +474,8 @@ class MonitorPage(Gtk.Box):
         self.tiles["vram"].update(gb(used), "of %s · %s queued" % (gb(total), gb(queued_mb)))
         hold = pol.get("max_temp_c")
         hot = g["temp_c"] is not None and hold is not None and g["temp_c"] >= hold
-        self.tiles["temp"].update("—" if g["temp_c"] is None else "%d °C" % g["temp_c"],
-                                  ("at hold limit: no new co-runners" if hot else "new co-runners held at %d °C" % hold)
+        self.tiles["temp"].update("—" if g["temp_c"] is None else fmt_temp(g["temp_c"]),
+                                  ("at hold limit: no new co-runners" if hot else "new co-runners held at %s" % fmt_temp(hold))
                                   if hold else "", "dialog-warning-symbolic" if hot else None)
         limits = sorted({THROTTLE.get(t, t) for t in g["throttle"]})
         self.tiles["power"].update(
@@ -499,7 +498,7 @@ class MonitorPage(Gtk.Box):
         self._render_cost()
         self.card_util.set_default_readout("now %s" % ("—" if g["util"] is None else "%d%%" % g["util"]))
         self.card_vram.set_default_readout("now %s of %s" % (gb(used), gb(total)))
-        self.card_temp.set_default_readout("now %s" % ("—" if g["temp_c"] is None else "%d °C" % g["temp_c"]))
+        self.card_temp.set_default_readout("now %s" % ("—" if g["temp_c"] is None else fmt_temp(g["temp_c"])))
         self.card_power.set_default_readout("now %s" % ("—" if g["power_w"] is None else "%d W" % g["power_w"]))
         set_text(self.card_vram.figures[0], gb(queued_mb))
         set_text(self.card_vram.figures[1], gb(max(0, used - queued_mb)))
@@ -723,8 +722,8 @@ class QueuePage(Gtk.Box):
             notes.append("An exclusive job is running, so nothing else can start until it ends.")
         hold = pol.get("max_temp_c")
         if hold and g["temp_c"] is not None and g["temp_c"] >= hold and running:
-            notes.append("GPU at %d °C: no new jobs start next to running ones until it cools below %d °C."
-                         % (g["temp_c"], hold))
+            notes.append("GPU at %s: no new jobs start next to running ones until it cools below %s."
+                         % (fmt_temp(g["temp_c"]), fmt_temp(hold)))
         set_text(self.cap_note, " ".join(notes))
         self.cap_note.set_visible(bool(notes))
         qs = st.get("queue") or {}
@@ -1013,7 +1012,7 @@ class ProfilesPage(Gtk.Box):
             ("GPU saturation", "—" if p["util_mean"] is None else "mean %d%%, p90 %d%%, max %d%%" % (
                 p["util_mean"], p["util_p90"], p["util_max"]), False),
             ("Thermals", "max %s, max %s%s" % (
-                "—" if p["max_temp_c"] is None else "%d °C" % p["max_temp_c"],
+                "—" if p["max_temp_c"] is None else fmt_temp(p["max_temp_c"]),
                 "—" if p["max_power_w"] is None else "%d W" % p["max_power_w"],
                 (" · clocks limited: " + ", ".join(THROTTLE.get(t, t) for t in p["throttle"].split(","))) if p["throttle"] else ""), False),
         ]
@@ -1061,7 +1060,14 @@ class PolicyPage(Gtk.Box):
         spin("headroom_mb", "VRAM headroom (MB)", "Always kept free for the desktop and other programs", 0, 8192, 128)
         spin("util_cap", "Saturation budget (%)", "Running jobs' declared GPU use may add up to this", 10, 400, 5)
         spin("max_running", "Concurrent jobs", "Most queued jobs allowed to run at once", 1, 32, 1)
-        spin("max_temp_c", "Thermal hold (°C)", "At this temperature no new job starts next to running ones", 50, 100, 1)
+        spin("max_temp_c", "Thermal hold (°C)", "", 50, 100, 1)
+        hold = self.rows["max_temp_c"]
+
+        def hold_in_f(*_):
+            hold.set_subtitle("At this temperature (%d °F) no new job starts next to running ones"
+                              % c_to_f(hold.get_value()))
+        hold.connect("notify::value", hold_in_f)
+        hold_in_f()
         bf = Adw.SwitchRow(title="Backfill short jobs",
                            subtitle="Let a job jump ahead if it finishes before the blocked one could start")
         bf.connect("notify::active", self._changed)
