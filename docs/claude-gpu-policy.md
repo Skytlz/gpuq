@@ -93,8 +93,8 @@ Quick commands (git, linters, a single test, short scripts) stay outside the que
    size the job's own worker pools to N as well (`-j8`, `pytest -n 8`, or read `GPUQ_CPUS`),
    so it keeps to the cores it asked for.
 3. `gpuq status` shows the cores and RAM in use (queued jobs and everything else), and
-   the busiest programs outside the queue. A job waits while the cores are full, also when
-   programs outside the queue fill them.
+   the busiest programs outside the queue. A CPU job waits while the cores are full, also
+   when programs outside the queue fill them. GPU jobs don't wait for cores.
 
 - If gpuq warns that a job kept more cores busy or used more RAM than it asked for,
   re-profile and use the new numbers next time.

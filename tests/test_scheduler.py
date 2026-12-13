@@ -129,7 +129,7 @@ class Admission(unittest.TestCase):
 
 
 class CoresAndRam(unittest.TestCase):
-    """Cores and RAM (scheduler.py): every job, GPU or CPU-only, needs them."""
+    """Cores and RAM (scheduler.py): CPU-only jobs wait for both, GPU jobs for RAM only."""
 
     def P(self, running, waiting, host=None, temp=50, policy=POL):
         return plan(100.0, running, waiting, TOTAL, used(running), temp, policy, host or HOST())
@@ -157,10 +157,37 @@ class CoresAndRam(unittest.TestCase):
         self.assertEqual(self.P(running, [C(2, cpus=1, mem=13000)]), [2])
         self.assertEqual(self.P(running, [C(2, cpus=1, mem=14000)]), [])
 
-    def test_gpu_jobs_need_a_core_too(self):
-        running = [C(1, cpus=13.5, start=0)]
-        self.assertEqual(self.P(running, [J(2, 1000, 10)]), [])  # one core by default
-        self.assertEqual(self.P(running, [J(2, 1000, 10, cpus=0.5)]), [2])
+    def test_gpu_jobs_dont_wait_for_cores(self):
+        # A busy computer slows a GPU job down, but an idle GPU does nothing at all.
+        self.assertEqual(self.P([C(1, cpus=14, start=0)], [J(2, 1000, 10)]), [2])
+        self.assertEqual(self.P([C(1, cpus=14, start=0)], [J(2, excl=True)]), [2])  # caught by the guard
+        self.assertEqual(self.P([C(1, cpus=4, start=0)], [J(2, 1000, 10, cpus=8)], HOST(outside_cpus=12)), [2])
+
+    def test_gpu_jobs_cores_still_count(self):
+        running = [J(1, 1000, 10, cpus=4, start=0)]
+        self.assertEqual(self.P(running, [C(2, cpus=10)]), [2])  # 4 + 10 = 14
+        self.assertEqual(self.P(running, [C(2, cpus=11)]), [])
+        self.assertEqual(self.P([J(1, 1000, 10, start=0)], [C(2, cpus=14)]), [])  # one core by default
+
+    def test_gpu_jobs_wait_for_ram(self):
+        running = [C(1, cpus=1, mem=50000, start=0)]  # of 53248 for the queue
+        self.assertEqual(self.P(running, [J(2, 1000, 10, mem=4000)]), [])
+        self.assertEqual(self.P(running, [J(2, 1000, 10, mem=3000)]), [2])
+
+    def test_a_gpu_job_passes_a_cpu_job_waiting_for_cores(self):
+        running = [C(1, cpus=8, start=0)]  # no runtime: nothing could backfill behind job 2
+        self.assertEqual(self.P(running, [C(2, cpus=8), J(3, 1000, 10)]), [3])
+        self.assertEqual(self.P(running, [C(2, cpus=8), J(3, excl=True)]), [3])
+        # ...but not a CPU-only one
+        self.assertEqual(self.P(running, [C(2, cpus=8), C(3, cpus=2)]), [])
+
+    def test_gpu_jobs_keep_their_order_among_themselves(self):
+        running = [J(1, 4000, 70, start=0), C(2, cpus=8, start=0)]
+        waiting = [C(3, cpus=8), J(4, 1000, 60), J(5, 1000, 20)]  # job 4 waits for saturation
+        self.assertEqual(self.P(running, waiting), [])  # job 5 may not pass job 4 (no runtimes)
+        running = [J(1, 4000, 70, start=0, time_s=600), C(2, cpus=8, start=0)]
+        waiting = [C(3, cpus=8), J(4, 1000, 60), J(5, 1000, 20, time_s=60)]
+        self.assertEqual(self.P(running, waiting), [5])  # ends before job 4 could start
 
     def test_cpu_jobs_skip_the_gpu_checks(self):
         gpu_full = [J(1, excl=True, start=0)]  # the whole GPU
@@ -169,10 +196,10 @@ class CoresAndRam(unittest.TestCase):
         self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=2)]), [6])
         self.assertEqual(self.P([J(1, 2000, 30, start=0)], [J(2, 1000, 10), C(3, cpus=2)], temp=85), [3])
 
-    def test_a_cpu_job_passes_a_gpu_job_waiting_for_the_gpu_only_if_it_leaves_it_cores(self):
-        slots = [J(i, 1000, 10, start=0) for i in range(1, 5)]  # 4 cores (one each), all GPU slots
-        self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=9)]), [6])  # 4 + 9 + 1 for job 5
-        self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=10)]), [])  # job 5 would lack a core
+    def test_a_cpu_job_passes_a_gpu_job_waiting_for_the_gpu_only_if_it_leaves_it_ram(self):
+        gpu_full = [J(1, excl=True, start=0)]  # no runtime: nothing could backfill behind job 2
+        self.assertEqual(self.P(gpu_full, [J(2, 1000, 10, mem=30000), C(3, cpus=12, mem=20000)]), [3])
+        self.assertEqual(self.P(gpu_full, [J(2, 1000, 10, mem=30000), C(3, cpus=12, mem=30000)]), [])
 
     def test_cpu_jobs_keep_their_order_behind_a_gpu_job(self):
         slots = [J(i, 1000, 10, start=0) for i in range(1, 5)]
@@ -200,12 +227,20 @@ class CoresAndRam(unittest.TestCase):
         self.assertEqual(eta[2], 600)  # 8 + 8 > 14: after job 1
         self.assertEqual(eta[3], 100)  # 8 + 4 fits, and it ends before job 2 could start: backfills
 
+
+class Backfill(unittest.TestCase):
     def setUp(self):
         # job 1 runs until t=1000 with 70% util; head job 2 needs 60% -> blocked until 1000
         self.running = [J(1, 4000, 70, time_s=1000, start=0)]
 
     def test_shadow_time(self):
         self.assertEqual(shadow_time(100, J(2, 4000, 60), self.running, CAP, POL), 1000)
+
+    def test_shadow_time_skips_jobs_without_runtime(self):
+        # Job 9 (no runtime) never ends, but job 2 fits next to it once job 1 has ended.
+        running = self.running + [J(9, 1000, 20, start=0)]
+        self.assertEqual(shadow_time(100, J(2, 4000, 60), running, CAP, POL), 1000)  # 20 + 60 after job 1
+        self.assertIsNone(shadow_time(100, J(2, 4000, 90), running, CAP, POL))  # 20 + 90 > 100: not while job 9 runs
 
     def test_short_job_backfills(self):
         waiting = [J(2, 4000, 60, time_s=600), J(3, 1000, 20, time_s=300)]

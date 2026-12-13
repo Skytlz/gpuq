@@ -162,15 +162,18 @@ waiting job *fits* if, together with everything running:
   there are no estimates).
 * **Thermal**: at or above `max_temp_c` (83 °C, 181 °F) no *additional* GPU job starts
   next to running ones.
-* **Cores**: `Σ max(declared, measured) + new ≤ cpu_cap − busy outside the queue`, for
-  every job (one core when a job doesn't say). `cpu_cap` 0 means all logical CPUs but
-  two. What programs outside the queue keep busy is averaged over half a minute.
+* **Cores**: `Σ max(declared, measured) + new ≤ cpu_cap − busy outside the queue`.
+  `cpu_cap` 0 means all logical CPUs but two. What programs outside the queue keep busy
+  is averaged over half a minute.
 * **RAM**: `Σ max(declared, measured) + new ≤ total − used outside the queue − mem_headroom`
   (4 GiB).
 
 The first five are for GPU jobs: a CPU-only job skips them, and an exclusive job has
-the GPU to itself but may run next to CPU-only jobs. Cores and RAM are checked where gpuq
-can read the computer's load: Linux for now.
+the GPU to itself but may run next to CPU-only jobs. Cores are for CPU-only jobs: a GPU
+job doesn't wait for them, since on a busy computer it still runs, if slower, while an
+idle GPU does nothing at all. Its cores (one when it doesn't say) count all the same, so
+CPU-only jobs leave them free. Cores and RAM are checked where gpuq can read the
+computer's load: Linux for now.
 
 **Order**: each waiting job has a position. A new job goes after the waiting
 jobs of equal or higher priority, so by default that's priority, then FIFO;
@@ -178,11 +181,13 @@ jobs of equal or higher priority, so by default that's priority, then FIFO;
 `gpuq run --now` skip the queue altogether: the job starts at once, next to
 whatever is running, and gpuq doesn't check that it fits. **Backfill** (EASY): if the head job does not
 fit, a later job may start now only if it fits now *and* its declared runtime
-ends before the head job's earliest possible start. Good time estimates
-therefore cut queueing delay without starving big jobs. A CPU-only job can't hold up a
-GPU job that waits for the GPU, so it may also start when the waiting GPU job would
-still have its cores and RAM next to it; CPU-only jobs keep their order among
-themselves. **Progress guarantee**:
+ends before the head job's earliest possible start (a running job without a
+runtime counts as never ending). Good time estimates therefore cut queueing delay
+without starving big jobs. GPU jobs and CPU-only jobs each keep their order among
+themselves, so each kind has its own head job. Across kinds, a GPU job may start
+ahead of a CPU-only job that waits for cores or RAM, and a CPU-only job ahead of a
+GPU job that waits for the GPU, if it leaves that job the RAM it needs.
+**Progress guarantee**:
 when no queued job is running, the head job is always admitted, even if its
 estimate exceeds free VRAM, so the queue can't wedge. `gpuq status` replays the
 policy forward in time to give each waiting job an estimated start.

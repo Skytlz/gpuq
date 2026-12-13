@@ -821,8 +821,8 @@ class QueuePage(Gtk.Box):
         notes = []
         if excl:
             notes.append("An exclusive job is running, so no other GPU job can start until it ends.")
-        if h is not None and h["free_cpus"] < 0.5 and waiting:
-            notes.append("The cores are full%s: waiting jobs start as they free up." % (
+        if h is not None and h["free_cpus"] < 0.5 and any(not w.get("gpu", 1) for w in waiting):
+            notes.append("The cores are full%s: waiting CPU jobs start as they free up." % (
                 ", most of them used outside the queue" if h["outside_cpus"] > cap_cpus / 2 else ""))
         hold = pol.get("max_temp_c")
         if hold and g["temp_c"] is not None and g["temp_c"] >= hold and running:
