@@ -13,6 +13,9 @@ A waiting job *fits* when, together with everything already running:
     (these four count GPU jobs only: a CPU-only job skips them, and an exclusive job
     has the GPU to itself but may run next to CPU-only jobs)
   * cores: sum(max(declared, measured)) + new <= cpu_cap - cores busy outside the queue
+    (CPU-only jobs only: a GPU job doesn't wait for cores, since on a busy computer it
+    still runs, if slower, and an idle GPU helps no one; its cores count all the same,
+    so CPU-only jobs leave them free)
   * RAM:   sum(max(declared, measured)) + new <= total - used outside the queue - mem_headroom
     (cores and RAM only when the computer's load is known: Linux)
 Progress guarantee: when nothing queued is running, the head job is always
@@ -25,12 +28,15 @@ without a position (queued by an older gpuq) come last, by priority then FIFO.
 If the head job does not fit, later jobs may *backfill* (EASY backfilling):
 start now only if they fit now *and*
 their declared runtime ends before the head job's earliest possible start
-("shadow time", computed from running jobs' declared runtimes). If any running
-job has no runtime estimate the shadow time is unknown and nothing backfills.
-A CPU-only job can't delay a GPU head job on the GPU: it may also start when, next to
-it, the head still has the cores and RAM it needs. CPU-only jobs keep their order
-among themselves: the first one that doesn't fit is their own head, which later
-CPU-only jobs may only backfill.
+("shadow time", computed from running jobs' declared runtimes). A running job with
+no runtime estimate is taken never to end: if the head job can't start before one
+of those ends, the shadow time is unknown and nothing backfills.
+GPU jobs and CPU-only jobs each keep their order among themselves: the first GPU job
+that doesn't fit is the head of the GPU jobs, the first CPU-only job that doesn't fit
+the head of the CPU-only jobs, and each head may only be backfilled by jobs of its own
+kind. Across kinds: a GPU job may pass a waiting CPU-only job (that job waits for cores
+or RAM, and a GPU job needs at most a few cores), and a CPU-only job may pass a waiting
+GPU job when it ends before that job could start or leaves it the RAM it needs.
 
 Thermal: while the GPU is at/above ``max_temp_c`` no *additional* GPU job starts
 next to running ones, so co-scheduling never pushes the card into throttling.
@@ -178,15 +184,17 @@ class _Load:
                 return False
             if self.vram + (j.vram_mb or 0) > self.cap.vram_mb or self.util + j.util > self.policy.util_cap:
                 return False
-        if self.cap.cpus is not None and self.cpus + j.want_cpus() > self.cap.cpus + 1e-9:
-            return False
+        elif self.cap.cpus is not None and self.cpus + j.want_cpus() > self.cap.cpus + 1e-9:
+            return False  # (a GPU job doesn't wait for cores)
         if self.cap.mem_mb is not None and self.mem + (j.mem_mb or 0) > self.cap.mem_mb:
             return False
         return True
 
     def leaves_room(self, j: JobView, head: JobView) -> bool:
-        """With ``j`` added, would the cores and RAM ``head`` needs still be free?"""
-        if self.cap.cpus is not None and self.cpus + j.want_cpus() + head.want_cpus() > self.cap.cpus + 1e-9:
+        """With ``j`` added, would the cores (if it waits for them) and RAM ``head`` needs
+        still be free?"""
+        if (not head.gpu and self.cap.cpus is not None
+                and self.cpus + j.want_cpus() + head.want_cpus() > self.cap.cpus + 1e-9):
             return False
         if self.cap.mem_mb is not None and self.mem + (j.mem_mb or 0) + (head.mem_mb or 0) > self.cap.mem_mb:
             return False
@@ -204,20 +212,17 @@ class _Load:
 
 
 def shadow_time(now: float, head: JobView, running: List[JobView], cap, policy: Policy) -> Optional[float]:
-    """Earliest time ``head`` fits, assuming running jobs end as declared."""
-    ends = []
-    for r in running:
-        e = r.expected_end()
-        if e is None:
-            return None
-        ends.append((max(e, now), r.id))
-    ends.sort()
+    """Earliest time ``head`` fits, assuming running jobs end as declared and jobs without
+    a runtime never do (None: not before one of those ends, or never)."""
+    if not running:
+        return now
+    ends = sorted((max(r.expected_end(), now), r.id) for r in running if r.expected_end() is not None)
     remaining = {r.id: r for r in running}
     for t, rid in ends:
         del remaining[rid]
         if _Load(cap, remaining.values(), policy).fits(head):
             return t
-    return now
+    return None
 
 
 def plan_with_cap(
@@ -234,9 +239,9 @@ def plan_with_cap(
     hot = temp_c is not None and policy.max_temp_c is not None and temp_c >= policy.max_temp_c
     admitted: List[int] = []
     active = list(running)
-    head: Optional[JobView] = None
-    shadow: Optional[float] = None
-    cpu_head: Optional[JobView] = None  # the first CPU-only job that doesn't fit, behind a GPU head
+    gpu_head: Optional[JobView] = None  # the first GPU job that doesn't fit
+    gpu_shadow: Optional[float] = None
+    cpu_head: Optional[JobView] = None  # the first CPU-only job that doesn't fit
     cpu_shadow: Optional[float] = None
 
     def ends_before(j: JobView, t: Optional[float]) -> bool:
@@ -246,21 +251,23 @@ def plan_with_cap(
         if hot and load.ngpu > 0 and j.gpu:
             continue  # no GPU job starts next to running ones; CPU-only jobs still may
         if load.fits(j):
-            if head is None:
-                pass
-            elif cpu_head is not None and not ends_before(j, cpu_shadow):
-                continue
-            elif not (ends_before(j, shadow) or (not j.gpu and head.gpu and load.leaves_room(j, head))):
-                continue
+            if j.gpu:  # GPU jobs pass waiting CPU-only jobs
+                if gpu_head is not None and not ends_before(j, gpu_shadow):
+                    continue
+            else:
+                if cpu_head is not None and not ends_before(j, cpu_shadow):
+                    continue
+                if gpu_head is not None and not (ends_before(j, gpu_shadow) or load.leaves_room(j, gpu_head)):
+                    continue
             admitted.append(j.id)
             load.add(j)
             started = copy.copy(j)
             started.start_ts = now
             active.append(started)
-        elif head is None:
-            head = j
-            shadow = shadow_time(now, head, active, cap, policy)
-        elif cpu_head is None and not j.gpu and head.gpu:
+        elif j.gpu and gpu_head is None:
+            gpu_head = j
+            gpu_shadow = shadow_time(now, j, active, cap, policy)
+        elif not j.gpu and cpu_head is None:
             cpu_head = j
             cpu_shadow = shadow_time(now, j, active, cap, policy)
     return admitted

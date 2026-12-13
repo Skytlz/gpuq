@@ -987,6 +987,23 @@ class CpuJobs(Base):
         a, b = self.jobs()
         self.assertFalse(self.overlap(a, b), "2 + 2 cores > 14 - 11 busy elsewhere")
 
+    def test_a_gpu_job_doesnt_wait_for_cores(self):
+        # Every core busy outside the queue: CPU jobs take turns, and a GPU job starts beside
+        # them, ahead of the CPU job that waits.
+        self.env["GPUQ_FAKE_HOST"] = json.dumps({"ncpu": 16, "busy": 16, "mem_total_mb": 65536})
+        first = self.run_cpu("--cpus", "2", "--time", "10s", cmd=[sys.executable, "-c", "import time; time.sleep(4)"])
+        time.sleep(0.5)
+        second = self.run_cpu("--cpus", "2", "--time", "10s")
+        time.sleep(0.4)
+        gpu = self.spawn(GPUQ + ["run", "--vram", "1G", "--util", "10", "--time", "10s", "--",
+                                 sys.executable, "-c", "import time; time.sleep(1)"])
+        self.wait_all([first, second, gpu])
+        a, b, c = self.jobs()
+        self.assertEqual((a["gpu"], b["gpu"], c["gpu"]), (0, 0, 1))
+        self.assertFalse(self.overlap(a, b), "the cores are full: the second CPU job waits")
+        self.assertTrue(self.overlap(a, c), "the GPU job doesn't wait for cores")
+        self.assertLess(c["start_ts"], b["start_ts"])
+
     def test_cpu_jobs_run_beside_a_job_that_has_the_whole_gpu(self):
         gpu = self.spawn(GPUQ + ["run", "--exclusive", "--", sys.executable, "-c", "import time; time.sleep(1.5)"])
         time.sleep(0.4)
