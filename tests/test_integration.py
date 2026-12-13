@@ -21,6 +21,7 @@ GPUQ = [sys.executable, os.path.join(ROOT, "bin", "gpuq")]
 PYHOOK = os.path.join(ROOT, "pyhook")
 WINDOWS = os.name == "nt"
 sys.path.insert(0, ROOT)
+from gpuq.db import SCHEMA_VERSION  # noqa: E402
 
 # Windows: Ctrl+Break needs a console shared with its target. A helper in its own hidden
 # console starts the command in a new process group, breaks it after WAIT seconds and
@@ -81,6 +82,8 @@ class Base(unittest.TestCase):
         self.env.update(
             GPUQ_HOME=self.home,
             GPUQ_FAKE_GPU=json.dumps({"total_mb": 12288, "used_mb": 1536}),
+            # The computer as idle (CPU jobs' own processes are still measured for real).
+            GPUQ_FAKE_HOST=json.dumps({"ncpu": 16, "busy": 0, "mem_total_mb": 65536, "mem_avail_mb": 61440}),
             PYTHONPATH=os.pathsep.join([PYHOOK, fake]),
         )
         for k in ("GPUQ_DISABLE", "GPUQ_JOB_ID", "GPUQ_VRAM", "GPUQ_UTIL", "GPUQ_TIME", "CUDA_VISIBLE_DEVICES"):
@@ -413,9 +416,10 @@ class Usage(Base):
         r = subprocess.run(GPUQ + ["history", "--json"], env=self.env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)[0]["log_path"], None)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         conn.execute("SELECT * FROM job_samples").fetchall()
-        conn.execute("SELECT queue_pos FROM jobs").fetchall()
+        conn.execute("SELECT queue_pos, gpu, cpus, mem_mb, cpu_s, peak_mem_mb FROM jobs").fetchall()
+        self.assertEqual(conn.execute("SELECT gpu FROM jobs").fetchall(), [(1,)])  # old jobs: GPU jobs
         conn.close()
 
     def test_log_option_captures_output(self):
@@ -587,7 +591,7 @@ class QueueControls(Base):
         r = self.gpuq("status", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 11)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         self.assertEqual(conn.execute("SELECT name FROM jobs").fetchall(), [("old",)])
         conn.close()
@@ -932,6 +936,137 @@ class Profile(Base):
         self.assertIsNone(res["rec_time_s"])
         self.assertLess(res["duration_s"], 5)
 
+
+
+# Burns CPU-seconds (not wall time, so a busy computer can't make it burn less), in
+# processes that the script waits for.
+BURN = textwrap.dedent(
+    """
+    import subprocess, sys, time
+    n, cpu_s, mem_mb, hold = int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+    code = "import time\\nwhile time.process_time() < %s: pass" % cpu_s
+    ps = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(n)]
+    for p in ps:
+        p.wait()
+    x = b"\\1" * (mem_mb * 2**20)
+    time.sleep(hold)
+    """
+)
+
+
+class CpuJobs(Base):
+    """CPU-only jobs (`--no-gpu`) wait for cores and RAM; every job's processes are measured."""
+
+    def setUp(self):
+        super().setUp()
+        self.burn = os.path.join(self.tmp, "burn.py")
+        with open(self.burn, "w") as f:
+            f.write(BURN)
+
+    def run_cpu(self, *flags, cmd=None):
+        cmd = cmd or [sys.executable, "-c", "import time; time.sleep(1.2)"]
+        return self.spawn(GPUQ + ["run", "--no-gpu"] + list(flags) + ["--"] + cmd)
+
+    def test_cpu_jobs_wait_for_cores(self):
+        # 16 logical CPUs: the queue fills 14. Two 10-core jobs take turns; two 6-core jobs share.
+        big = [self.run_cpu("--cpus", "10", "--time", "10s") for _ in range(2)]
+        self.wait_all(big)
+        a, b = self.jobs()
+        self.assertFalse(self.overlap(a, b), "10 + 10 cores > 14")
+        small = [self.run_cpu("--cpus", "6", "--time", "10s") for _ in range(2)]
+        self.wait_all(small)
+        c, d = self.jobs()[2:]
+        self.assertTrue(self.overlap(c, d), "6 + 6 cores fit in 14")
+        self.assertEqual({j["gpu"] for j in self.jobs()}, {0})
+        self.assertEqual({j["vram_mb"] for j in self.jobs()}, {0})
+
+    def test_cores_busy_outside_the_queue_hold_jobs_back(self):
+        self.env["GPUQ_FAKE_HOST"] = json.dumps({"ncpu": 16, "busy": 11, "mem_total_mb": 65536})
+        ps = [self.run_cpu("--cpus", "2", "--time", "10s") for _ in range(2)]
+        self.wait_all(ps)
+        a, b = self.jobs()
+        self.assertFalse(self.overlap(a, b), "2 + 2 cores > 14 - 11 busy elsewhere")
+
+    def test_cpu_jobs_run_beside_a_job_that_has_the_whole_gpu(self):
+        gpu = self.spawn(GPUQ + ["run", "--exclusive", "--", sys.executable, "-c", "import time; time.sleep(1.5)"])
+        time.sleep(0.4)
+        cpu = self.run_cpu("--cpus", "4", "--time", "10s")
+        self.wait_all([gpu, cpu])
+        a, b = self.jobs()
+        self.assertTrue(self.overlap(a, b))
+
+    def test_thread_pools_get_the_cores(self):
+        show = [sys.executable, "-c", "import os; print(os.environ.get('OMP_NUM_THREADS'), "
+                                      "os.environ.get('MKL_NUM_THREADS'), os.environ['GPUQ_CPUS'])"]
+        rc, out, err = self.wait_all([self.run_cpu("--cpus", "2.5", cmd=show)])[0]
+        self.assertEqual((rc, out.split()), (0, ["3", "3", "3"]), err)
+        self.env["OMP_NUM_THREADS"] = "7"  # the job's own choice stays
+        rc, out, err = self.wait_all([self.run_cpu("--cpus", "2", cmd=show)])[0]
+        self.assertEqual(out.split(), ["7", "2", "2"], err)
+
+    @unittest.skipIf(WINDOWS, "processes are measured from /proc")
+    def test_a_jobs_processes_are_measured(self):
+        # Two children burn 0.8 CPU-seconds each, then the script holds 200 MB for 3 s.
+        p = self.run_cpu("--cpus", "2", "--mem", "512M", "--time", "1m",
+                         cmd=[sys.executable, self.burn, "2", "0.8", "200", "3"])
+        rc, _, err = self.wait_all([p], timeout=120)[0]
+        self.assertEqual(rc, 0, err)
+        j = self.jobs()[0]
+        self.assertGreaterEqual(j["cpu_s"], 1.5, j)
+        self.assertLess(j["cpu_s"], 3.5, j)
+        self.assertGreaterEqual(j["peak_mem_mb"], 190, j)
+        self.assertIn("peak RAM", err)
+        samples = sqlite3.connect(os.path.join(self.home, "queue.db")).execute(
+            "SELECT COUNT(*) FROM job_samples WHERE job_id=? AND cpus IS NOT NULL", (j["id"],)).fetchone()[0]
+        self.assertGreaterEqual(samples, 1)
+
+    @unittest.skipIf(WINDOWS, "processes are measured from /proc")
+    def test_profile_measures_cores_and_ram_and_recommends_a_cpu_job(self):
+        p = self.spawn(GPUQ + ["profile", "--no-gpu", "--json", "--", sys.executable, self.burn, "2", "2", "150", "1.5"])
+        rc, out, err = self.wait_all([p], timeout=120)[0]
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out)
+        self.assertFalse(res["gpu"])
+        self.assertGreater(res["cpus_p90"], 0.8)
+        self.assertGreaterEqual(res["rec_cpus"], 1.0)
+        self.assertGreaterEqual(res["peak_mem_mb"], 140)
+        self.assertFalse(any("GPU memory" in w for w in res["warnings"]), res["warnings"])
+        prof = self.jobs()[0]
+        self.assertEqual((prof["gpu"], prof["exclusive"]), (0, 0))
+        text = subprocess.run(GPUQ + ["profiles"], env=self.env, capture_output=True, text=True).stdout
+        self.assertIn("--no-gpu --cpus", text)
+        # --from-profile: a CPU-only job, with the profile's cores and RAM
+        r = subprocess.run(GPUQ + ["run", "--from-profile", str(res["profile_id"]), "--", sys.executable, "-c", "pass"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        job = self.jobs()[-1]
+        self.assertEqual((job["gpu"], job["cpus"], job["mem_mb"]), (0, res["rec_cpus"], res["rec_mem_mb"]))
+
+    def test_cuda_inside_a_cpu_job_still_queues_for_the_gpu(self):
+        # --no-gpu is no way around the GPU queue: the guard queues the CUDA use on its own.
+        code = "import torch; torch.cuda._lazy_init(); print('cuda ok')"
+        rc, out, err = self.wait_all([self.run_cpu("--cpus", "2", cmd=[sys.executable, "-c", code])])[0]
+        self.assertEqual(rc, 0, err)
+        self.assertIn("cuda ok", out)
+        outer, inner = self.jobs()
+        self.assertEqual((outer["gpu"], inner["gpu"], inner["source"]), (0, 1, "guard"))
+        self.assertEqual(inner["cpus"], 0)  # on the outer job's cores
+        self.assertIn("queued for the GPU", err)
+
+    def test_no_gpu_refuses_gpu_estimates(self):
+        r = subprocess.run(GPUQ + ["run", "--no-gpu", "--vram", "2G", "--", sys.executable, "-c", "pass"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--no-gpu", r.stderr)
+
+    def test_status_shows_the_cpu_and_ram(self):
+        r = subprocess.run(GPUQ + ["status", "--json"], env=self.env, capture_output=True, text=True)
+        h = json.loads(r.stdout)["host"]
+        self.assertEqual((h["ncpu"], h["cpu_cap"], h["mem_total_mb"]), (16, 14, 65536))
+        self.assertEqual(h["mem_used_mb"], 65536 - 61440)
+        text = subprocess.run(GPUQ + ["status"], env=self.env, capture_output=True, text=True).stdout
+        self.assertIn("CPU 16 threads", text)
+        self.assertIn("RAM ", text)
 
 
 @unittest.skipIf(WINDOWS, "Linux desktop entry")

@@ -4,17 +4,32 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gpuq.scheduler import JobView, Policy, order, plan, shadow_time, simulate  # noqa: E402
-from gpuq.units import fmt_temp, parse_duration_s, parse_size_mb, parse_util  # noqa: E402
+from gpuq.scheduler import HostLoad, JobView, Policy, order, plan, shadow_time, simulate  # noqa: E402
+from gpuq.units import fmt_cpus, fmt_temp, parse_cpus, parse_duration_s, parse_size_mb, parse_util  # noqa: E402
 
 TOTAL, EXTERNAL = 12288, 1536  # 12 GiB card, desktop uses 1.5 GiB
 POL = Policy(headroom_mb=512, util_cap=100, max_running=4, max_temp_c=83, backfill=True)
 CAP = TOTAL - EXTERNAL - 512  # 10240 MiB usable by the queue
 
 
-def J(id, vram=None, util=100, time_s=None, excl=False, prio=0, submit=None, start=None, actual=0, pos=None):
+def J(id, vram=None, util=100, time_s=None, excl=False, prio=0, submit=None, start=None, actual=0, pos=None,
+      cpus=None, mem=None, actual_cpus=0.0, actual_mem=0):
     return JobView(id=id, priority=prio, submit_ts=float(id if submit is None else submit), start_ts=start,
-                   vram_mb=vram, util=util, time_s=time_s, exclusive=excl, actual_mb=actual, pos=pos)
+                   vram_mb=vram, util=util, time_s=time_s, exclusive=excl, actual_mb=actual, pos=pos,
+                   cpus=cpus, mem_mb=mem, actual_cpus=actual_cpus, actual_mem_mb=actual_mem)
+
+
+def C(id, cpus=None, mem=None, time_s=None, start=None, actual_cpus=0.0, actual_mem=0, **kw):
+    """A CPU-only job."""
+    j = J(id, vram=0, util=0, time_s=time_s, start=start, cpus=cpus, mem=mem, actual_cpus=actual_cpus,
+          actual_mem=actual_mem, **kw)
+    j.gpu = False
+    return j
+
+
+# 16 logical CPUs (the queue may fill 14), 64 GiB of RAM
+def HOST(outside_cpus=0.0, outside_mem=8192):
+    return HostLoad(ncpu=16, outside_cpus=outside_cpus, mem_total_mb=65536, outside_mem_mb=outside_mem)
 
 
 def used(running):
@@ -47,6 +62,14 @@ class Units(unittest.TestCase):
         self.assertEqual(fmt_temp(83, space=""), "83°C (181°F)")  # 181.4
         self.assertEqual(fmt_temp(64.6), "65 °C (148 °F)")  # 148.28: each from the reading, not the other
         self.assertEqual(fmt_temp(None), "-")
+
+    def test_cores(self):
+        self.assertEqual(parse_cpus("4"), 4.0)
+        self.assertEqual(parse_cpus("1.5"), 1.5)
+        for bad in ("0", "-2", "lots", "nan"):
+            with self.assertRaises(ValueError):
+                parse_cpus(bad)
+        self.assertEqual([fmt_cpus(x) for x in (4, 1.5, 0.25, 12.345, 0, None)], ["4", "1.5", "0.25", "12.3", "0", "-"])
 
     def test_util(self):
         self.assertEqual(parse_util("60%"), 60)
@@ -105,7 +128,78 @@ class Admission(unittest.TestCase):
         self.assertEqual(P([], [J(2, 1000, 10)], temp=85), [2])  # alone is fine
 
 
-class Backfill(unittest.TestCase):
+class CoresAndRam(unittest.TestCase):
+    """Cores and RAM (scheduler.py): every job, GPU or CPU-only, needs them."""
+
+    def P(self, running, waiting, host=None, temp=50, policy=POL):
+        return plan(100.0, running, waiting, TOTAL, used(running), temp, policy, host or HOST())
+
+    def test_cpu_jobs_share_the_cores(self):
+        running = [C(1, cpus=8, start=0)]
+        self.assertEqual(self.P(running, [C(2, cpus=6)]), [2])  # 8 + 6 = 14: all of them
+        self.assertEqual(self.P(running, [C(2, cpus=7)]), [])
+
+    def test_cores_busy_outside_the_queue_count(self):
+        running = [C(1, cpus=2, start=0)]
+        self.assertEqual(self.P(running, [C(2, cpus=4)], HOST(outside_cpus=8)), [2])  # 2 + 4 <= 14 - 8
+        self.assertEqual(self.P(running, [C(2, cpus=4)], HOST(outside_cpus=9)), [])
+        # ... but with nothing of the queue's running, the head job starts anyway (progress)
+        self.assertEqual(self.P([], [C(2, cpus=4)], HOST(outside_cpus=15)), [2])
+
+    def test_a_job_is_charged_what_it_uses_when_more_than_it_said(self):
+        self.assertEqual(self.P([C(1, cpus=2, actual_cpus=10, start=0)], [C(2, cpus=4)]), [2])  # 10 + 4 = 14
+        self.assertEqual(self.P([C(1, cpus=2, actual_cpus=11, start=0)], [C(2, cpus=4)]), [])
+        self.assertEqual(self.P([C(1, cpus=2, actual_mem=48000, start=0)], [C(2, cpus=1, mem=8192)]), [])
+
+    def test_ram(self):
+        # 65536 - 8192 outside - 4096 headroom = 53248 MiB for the queue
+        running = [C(1, cpus=1, mem=40000, start=0)]
+        self.assertEqual(self.P(running, [C(2, cpus=1, mem=13000)]), [2])
+        self.assertEqual(self.P(running, [C(2, cpus=1, mem=14000)]), [])
+
+    def test_gpu_jobs_need_a_core_too(self):
+        running = [C(1, cpus=13.5, start=0)]
+        self.assertEqual(self.P(running, [J(2, 1000, 10)]), [])  # one core by default
+        self.assertEqual(self.P(running, [J(2, 1000, 10, cpus=0.5)]), [2])
+
+    def test_cpu_jobs_skip_the_gpu_checks(self):
+        gpu_full = [J(1, excl=True, start=0)]  # the whole GPU
+        self.assertEqual(self.P(gpu_full, [C(2, cpus=4), J(3, 1000, 10)]), [2])
+        slots = [J(i, 1000, 10, start=0) for i in range(1, 5)]  # max_running GPU jobs
+        self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=2)]), [6])
+        self.assertEqual(self.P([J(1, 2000, 30, start=0)], [J(2, 1000, 10), C(3, cpus=2)], temp=85), [3])
+
+    def test_a_cpu_job_passes_a_gpu_job_waiting_for_the_gpu_only_if_it_leaves_it_cores(self):
+        slots = [J(i, 1000, 10, start=0) for i in range(1, 5)]  # 4 cores (one each), all GPU slots
+        self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=9)]), [6])  # 4 + 9 + 1 for job 5
+        self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=10)]), [])  # job 5 would lack a core
+
+    def test_cpu_jobs_keep_their_order_behind_a_gpu_job(self):
+        slots = [J(i, 1000, 10, start=0) for i in range(1, 5)]
+        # job 6 waits for cores: job 7, behind it, may not take them (nothing says when job 6 could start)
+        self.assertEqual(self.P(slots, [J(5, 1000, 10), C(6, cpus=12), C(7, cpus=2)]), [])
+        timed = [J(i, 1000, 10, start=0, time_s=600) for i in range(1, 5)]
+        self.assertEqual(self.P(timed, [J(5, 1000, 10), C(6, cpus=12), C(7, cpus=2, time_s=60)]), [7])  # ends first
+
+    def test_an_exclusive_job_may_start_next_to_cpu_jobs(self):
+        self.assertEqual(self.P([C(1, cpus=4, start=0)], [J(2, excl=True)]), [2])
+        self.assertEqual(self.P([C(1, cpus=4, start=0), J(2, 1000, 10, start=0)], [J(3, excl=True)]), [])
+
+    def test_unknown_load_limits_nothing(self):
+        self.assertEqual(plan(100.0, [C(1, cpus=100, start=0)], [C(2, cpus=100)], TOTAL, EXTERNAL, 50, POL, None), [2])
+
+    def test_cpu_cap(self):
+        pol = Policy(headroom_mb=512, cpu_cap=8)
+        self.assertEqual(self.P([C(1, cpus=4, start=0)], [C(2, cpus=5)], policy=pol), [])
+        self.assertEqual(self.P([C(1, cpus=4, start=0)], [C(2, cpus=4)], policy=pol), [2])
+
+    def test_eta_counts_cores(self):
+        running = [C(1, cpus=8, time_s=600, start=0)]
+        eta = simulate(100, running, [C(2, cpus=8, time_s=60), C(3, cpus=4, time_s=60)], TOTAL, used(running),
+                       POL, HOST())
+        self.assertEqual(eta[2], 600)  # 8 + 8 > 14: after job 1
+        self.assertEqual(eta[3], 100)  # 8 + 4 fits, and it ends before job 2 could start: backfills
+
     def setUp(self):
         # job 1 runs until t=1000 with 70% util; head job 2 needs 60% -> blocked until 1000
         self.running = [J(1, 4000, 70, time_s=1000, start=0)]

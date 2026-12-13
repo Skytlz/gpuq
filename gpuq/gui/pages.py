@@ -21,7 +21,7 @@ from ..energy import (J_PER_KWH, day_slots, fmt_cost, fmt_energy, fmt_energy_cos
 from ..units import c_to_f, flag_dur, flag_size, fmt_temp  # noqa: E402
 from .charts import Bar, BarChart, Meter, SegmentedBar, Series, TimeChart, color  # noqa: E402
 from .timeseries import JobSpan, bucket_means  # noqa: E402
-from .widgets import (SOURCE, ChartCard, KeyedRows, StatTile, ago, detail_row, dur, gb, label,  # noqa: E402
+from .widgets import (SOURCE, ChartCard, KeyedRows, StatTile, ago, cores, detail_row, dur, gb, label,  # noqa: E402
                       legend, set_text, state_badge)
 
 THROTTLE = {"sw-power-cap": "power cap", "hw-slowdown": "hardware slowdown", "sw-thermal": "thermal",
@@ -89,6 +89,9 @@ class MonitorPage(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
         self.samples: Deque[Dict[str, Any]] = deque(maxlen=self.HISTORY_S + 120)
+        self.host_samples: Deque[tuple] = deque(maxlen=self.HISTORY_S + 120)
+        self.host_telemetry: List[tuple] = []
+        self._host_bucketed: Tuple[Any, list] = (None, [])
         prefs = window.prefs
         self.window_s = prefs["chart_range"] if prefs["chart_range"] in dict(self.RANGES) else 300
         self.telemetry: List[tuple] = []
@@ -104,8 +107,9 @@ class MonitorPage(Gtk.Box):
         # headline stat tiles
         self.tiles = {k: StatTile(t) for k, t in (("util", "GPU utilization"), ("vram", "VRAM in use"),
                                                    ("temp", "Temperature"), ("power", "Power draw"),
-                                                   ("energy", "GPU energy today"))}
-        tiles = _flow(5, 2)
+                                                   ("energy", "GPU energy today"), ("cpu", "CPU in use"),
+                                                   ("ram", "RAM in use"))}
+        tiles = _flow(4, 2)
         for t in self.tiles.values():
             _flow_add(tiles, t)
         box.append(tiles)
@@ -157,12 +161,22 @@ class MonitorPage(Gtk.Box):
             (lambda: color("series", 1), "Not queued", "")], legend_shape="box")
         self.card_temp = ChartCard("Temperature", self.c_temp)
         self.card_power = ChartCard("Power draw", self.c_power)
-        self.charts = (self.c_util, self.c_vram, self.c_temp, self.c_power)
+        self.c_cpu = TimeChart("Cores busy over time, queued jobs and other programs stacked",
+                               lambda v: cores(v, unit=False), stacked=True)
+        self.c_ram = TimeChart("RAM in use over time, queued jobs and other programs stacked",
+                               lambda v: "%g GB" % round(v, 1), stacked=True)
+        self.card_cpu = ChartCard("CPU", self.c_cpu, [
+            (lambda: color("series", 0), "Queued jobs", ""),
+            (lambda: color("series", 1), "Not queued", "")], legend_shape="box")
+        self.card_ram = ChartCard("RAM", self.c_ram, [
+            (lambda: color("series", 0), "Queued jobs", ""),
+            (lambda: color("series", 1), "Not queued", "")], legend_shape="box")
+        self.charts = (self.c_util, self.c_vram, self.c_temp, self.c_power, self.c_cpu, self.c_ram)
         for c in self.charts:
             c.set_window(self.window_s)
         self._describe_range()
         charts = _flow(2, 1)
-        for card in (self.card_util, self.card_vram, self.card_temp, self.card_power):
+        for card in (self.card_util, self.card_vram, self.card_temp, self.card_power, self.card_cpu, self.card_ram):
             _flow_add(charts, card)
         box.append(charts)
 
@@ -369,6 +383,28 @@ class MonitorPage(Gtk.Box):
             self._bucketed = (key, bucket_means(rows, width))
         return self._bucketed[1]
 
+    def _host_rows(self) -> List[tuple]:
+        """(ts, queued cores, other cores, queued RAM MB, other RAM MB) for the selected range,
+        like _series_rows."""
+        def rows_of(tele):
+            return [(t, q, None if busy is None or q is None else max(0.0, busy - q),
+                     qm, None if used is None or qm is None else max(0, used - qm))
+                    for t, _n, busy, q, _total, used, qm in tele]
+
+        tele = self.host_telemetry
+        if not self._long():
+            live = list(self.host_samples)
+            first = live[0][0] if live else time.time()
+            lo = bisect.bisect_left(tele, (time.time() - self.window_s - 10,))
+            hi = bisect.bisect_left(tele, (first - 0.5,))
+            return rows_of(tele[lo:hi]) + live
+        width = self.window_s / self.BUCKETS
+        key = (len(tele), tele[-1][0] if tele else None, width)
+        if self._host_bucketed[0] != key:
+            start = bisect.bisect_left(tele, (time.time() - self.window_s - width,))
+            self._host_bucketed = (key, bucket_means(rows_of(tele[start:]), width))
+        return self._host_bucketed[1]
+
     def _job_spans(self) -> List[JobSpan]:
         if not self.jobs_check.get_active():
             return []
@@ -408,6 +444,21 @@ class MonitorPage(Gtk.Box):
             self.c_power.y_range = (0, g["power_limit_w"] * 1.1)
             self.c_power.threshold = (g["power_limit_w"], "limit %d W" % round(g["power_limit_w"]))
         self.c_power.set_data([Series("Power", 0, col(6), fmt=lambda v: "%d W" % round(v))])
+        h = st.get("host")
+        if h is not None:
+            hrows = self._host_rows()
+            hts = [r[0] for r in hrows]
+            hcol = lambda i, f=None: list(zip(hts, (r[i] if f is None or r[i] is None else f(r[i])  # noqa: E731
+                                                     for r in hrows)))
+            self.c_cpu.y_range = (0, h["ncpu"])
+            self.c_cpu.threshold = (h["cpu_cap"], "jobs' cap %s" % cores(h["cpu_cap"], unit=False))
+            fmt_c = lambda v: cores(v)  # noqa: E731
+            self.c_cpu.set_data([Series("Queued jobs", 0, hcol(1), fmt=fmt_c),
+                                 Series("Not queued", 1, hcol(2), fmt=fmt_c)])
+            self.c_ram.y_range = (0, max(1.0, round(h["mem_total_mb"] / 1024)))
+            fmt_g = lambda v: "%.1f GB" % v  # noqa: E731
+            self.c_ram.set_data([Series("Queued jobs", 0, hcol(3, lambda mb: mb / 1024), fmt=fmt_g),
+                                 Series("Not queued", 1, hcol(4, lambda mb: mb / 1024), fmt=fmt_g)])
 
     # ------------------------------------------------------------ processes
     def _make_proc(self, p: dict) -> Adw.ActionRow:
@@ -448,10 +499,24 @@ class MonitorPage(Gtk.Box):
 
     # --------------------------------------------------------------- update
     def update(self, st: dict, telemetry: Optional[List[tuple]] = None, history: Optional[List[dict]] = None,
-               energy: Optional[Tuple[List[tuple], List[tuple]]] = None) -> None:
+               energy: Optional[Tuple[List[tuple], List[tuple]]] = None,
+               host_telemetry: Optional[List[tuple]] = None) -> None:
         self.last_status = st
         if telemetry is not None:
             self.telemetry = telemetry
+        if host_telemetry is not None:
+            self.host_telemetry = host_telemetry
+        h = st.get("host")
+        for w in (self.tiles["cpu"], self.tiles["ram"], self.card_cpu, self.card_ram):
+            (w.get_parent() or w).set_visible(h is not None)  # the flow box's cell, not just its content
+        if h is not None and h["busy_cpus"] is not None:
+            q, qm = h["queued_cpus"], h["queued_mem_mb"]
+            self.host_samples.append((time.time(), q, max(0.0, h["busy_cpus"] - q), qm,
+                                      max(0, h["mem_used_mb"] - qm)))
+            self.tiles["cpu"].update("%s of %d" % (cores(h["busy_cpus"], unit=False), h["ncpu"]),
+                                     "%s queued · %s free for jobs" % (cores(q, unit=False),
+                                                                      cores(max(0.0, h["free_cpus"]), unit=False)))
+            self.tiles["ram"].update(gb(h["mem_used_mb"]), "of %s · %s queued" % (gb(h["mem_total_mb"]), gb(qm)))
         if history is not None:
             self.history = history
         if energy is not None:
@@ -502,6 +567,13 @@ class MonitorPage(Gtk.Box):
         self.card_power.set_default_readout("now %s" % ("—" if g["power_w"] is None else "%d W" % g["power_w"]))
         set_text(self.card_vram.figures[0], gb(queued_mb))
         set_text(self.card_vram.figures[1], gb(max(0, used - queued_mb)))
+        if h is not None and h["busy_cpus"] is not None:
+            self.card_cpu.set_default_readout("now %s of %d busy" % (cores(h["busy_cpus"], unit=False), h["ncpu"]))
+            self.card_ram.set_default_readout("now %s of %s" % (gb(h["mem_used_mb"]), gb(h["mem_total_mb"])))
+            set_text(self.card_cpu.figures[0], cores(h["queued_cpus"]))
+            set_text(self.card_cpu.figures[1], cores(max(0.0, h["busy_cpus"] - h["queued_cpus"])))
+            set_text(self.card_ram.figures[0], gb(h["queued_mem_mb"]))
+            set_text(self.card_ram.figures[1], gb(max(0, h["mem_used_mb"] - h["queued_mem_mb"])))
 
         # split
         free = max(0, total - used)
@@ -537,11 +609,13 @@ class QueuePage(Gtk.Box):
         cap.add_css_class("card")
         cap.add_css_class("chart-card")
         cap.append(label("Queue capacity", ["heading"]))
-        cap.append(label("What running jobs have claimed. A waiting job starts when its estimates fit in what is left.",
+        cap.append(label("What running jobs have claimed. A waiting job starts when its estimates fit in what is "
+                         "left. Cores and RAM also count what programs outside the queue use.",
                          ["caption", "dim-label"], wrap=True))
         meters = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=4)
         self.meters = {}
-        for key, name in (("vram", "VRAM"), ("util", "GPU saturation"), ("jobs", "Running jobs")):
+        for key, name in (("vram", "VRAM"), ("util", "GPU saturation"), ("jobs", "GPU jobs"),
+                          ("cpus", "Cores"), ("mem", "RAM")):
             # name · status · figure on one line, the bar full width below (fits any window width)
             head = Gtk.Box(spacing=8)
             name_l = label(name)
@@ -561,6 +635,8 @@ class QueuePage(Gtk.Box):
             item.append(m)
             meters.append(item)
             self.meters[key] = (m, fig, status)
+            item.set_visible(key not in ("cpus", "mem"))  # until the computer's load is known
+            m.item = item
         cap.append(meters)
         self.cap_note = label("", ["caption"], wrap=True)
         cap.append(self.cap_note)
@@ -651,9 +727,14 @@ class QueuePage(Gtk.Box):
         row.job = j
         now = time.time()
         who = " · from Claude" if j["claude"] else ""
+        want = 1 if j.get("cpus") is None else j["cpus"]
         if row.running:
-            est = "whole GPU" if j["exclusive"] else "%s est" % gb(j["vram_mb"])
-            sub = "job %d · %s, %s now · %d%%%s" % (j["id"], est, gb(j["cur_vram_mb"]), j["util"], who)
+            if j.get("gpu", 1):
+                est = "whole GPU" if j["exclusive"] else "%s est" % gb(j["vram_mb"])
+                sub = "job %d · %s, %s now · %d%%%s" % (j["id"], est, gb(j["cur_vram_mb"]), j["util"], who)
+            else:
+                sub = "job %d · CPU only · %s, %s now · RAM %s%s" % (
+                    j["id"], cores(want), cores(j.get("cur_cpus") or 0, unit=False), gb(j.get("cur_mem_mb")), who)
             el = now - (j["start_ts"] or now)
             if j["time_s"]:
                 frac = el / j["time_s"]
@@ -663,9 +744,11 @@ class QueuePage(Gtk.Box):
                 row.meter.set_value(0)
                 set_text(row.progress, "%s · no estimate" % dur(el))
         else:
-            est = "whole GPU" if j["exclusive"] else gb(j["vram_mb"])
-            sub = "job %d · %s · %d%% · %s · waiting %s%s" % (j["id"], est, j["util"], dur(j["time_s"]),
-                                                              dur(now - j["submit_ts"]), who)
+            if j.get("gpu", 1):
+                est = "%s · %d%%" % ("whole GPU" if j["exclusive"] else gb(j["vram_mb"]), j["util"])
+            else:
+                est = "CPU only · %s%s" % (cores(want), " · %s" % gb(j["mem_mb"]) if j.get("mem_mb") else "")
+            sub = "job %d · %s · %s · waiting %s%s" % (j["id"], est, dur(j["time_s"]), dur(now - j["submit_ts"]), who)
             es = j.get("est_start")
             if j.get("parked_ts"):
                 text = "waits for Start"  # its gpuq process ended: Start restarts it
@@ -687,9 +770,12 @@ class QueuePage(Gtk.Box):
         set_text(row.v_cmd, j["cmd"] or "")
         set_text(row.v_cwd, j["cwd"] or "")
         set_text(row.v_src, "%s · %s%s" % (SOURCE.get(j["source"], j["source"]), ago(j["submit_ts"]), who))
-        set_text(row.v_est, "%s · %d%% · %s · priority %d" % (
-            "exclusive" if j["exclusive"] else gb(j["vram_mb"]), j["util"], dur(j["time_s"]) if j["time_s"] else "no time estimate",
-            j["priority"]))
+        gpu_est = ("%s · %d%% · " % ("exclusive" if j["exclusive"] else gb(j["vram_mb"]), j["util"])
+                   if j.get("gpu", 1) else "CPU only · ")
+        set_text(row.v_est, "%s%s%s · %s · priority %d" % (
+            gpu_est, cores(want) if j.get("cpus") is not None else "1 core (not given)",
+            " · RAM %s" % gb(j["mem_mb"]) if j.get("mem_mb") else "",
+            dur(j["time_s"]) if j["time_s"] else "no time estimate", j["priority"]))
         row.r_note.set_visible(bool(j["note"]))
         set_text(row.v_note, j["note"] or "")
         row.r_energy.set_visible(row.running and j.get("energy_j") is not None)
@@ -703,13 +789,27 @@ class QueuePage(Gtk.Box):
         g, pol, running, waiting = st["gpu"], st["policy"], st["running"], st["waiting"]
         cap_mb = max(0, (g["total_mb"] or 0) - g["external_mb"] - pol["headroom_mb"])
         excl = any(r["exclusive"] for r in running)
-        claimed = sum(max(r["vram_mb"] or 0, r["cur_vram_mb"] or 0) for r in running)
-        util = sum(r["util"] for r in running)
+        gpu_jobs = [r for r in running if r.get("gpu", 1)]
+        claimed = sum(max(r["vram_mb"] or 0, r["cur_vram_mb"] or 0) for r in gpu_jobs)
+        util = sum(r["util"] for r in gpu_jobs)
         vals = {
             "vram": (cap_mb if excl else claimed, cap_mb, "%s of %s" % (gb(claimed), gb(cap_mb))),
             "util": (pol["util_cap"] if excl else util, pol["util_cap"], "%d of %d%%" % (util, pol["util_cap"])),
-            "jobs": (len(running), pol["max_running"], "%d of %d" % (len(running), pol["max_running"])),
+            "jobs": (len(gpu_jobs), pol["max_running"], "%d of %d" % (len(gpu_jobs), pol["max_running"])),
         }
+        h = st.get("host")
+        for key in ("cpus", "mem"):
+            self.meters[key][0].item.set_visible(h is not None)
+        if h is not None:
+            cap_cpus = h["cpu_cap"]
+            used_cpus = max(0.0, cap_cpus - h["free_cpus"])
+            vals["cpus"] = (used_cpus, cap_cpus, "%s of %s · %s outside the queue" % (
+                cores(used_cpus - h["outside_cpus"], unit=False), cores(cap_cpus, unit=False),
+                cores(h["outside_cpus"], unit=False)))
+            cap_mem = h["mem_total_mb"] - h["mem_headroom_mb"]
+            used_mem = max(0, cap_mem - h["free_mem_mb"])
+            vals["mem"] = (used_mem, cap_mem, "%s of %s · %s outside" % (
+                gb(used_mem - h["outside_mem_mb"]), gb(cap_mem), gb(h["outside_mem_mb"])))
         for key, (used, cap, text) in vals.items():
             m, fig, status = self.meters[key]
             frac = used / cap if cap else 1.0
@@ -720,7 +820,10 @@ class QueuePage(Gtk.Box):
             set_text(status.text, "Full" if frac >= 1 else ("Nearly full" if frac >= 0.9 else ""))
         notes = []
         if excl:
-            notes.append("An exclusive job is running, so nothing else can start until it ends.")
+            notes.append("An exclusive job is running, so no other GPU job can start until it ends.")
+        if h is not None and h["free_cpus"] < 0.5 and waiting:
+            notes.append("The cores are full%s: waiting jobs start as they free up." % (
+                ", most of them used outside the queue" if h["outside_cpus"] > cap_cpus / 2 else ""))
         hold = pol.get("max_temp_c")
         if hold and g["temp_c"] is not None and g["temp_c"] >= hold and running:
             notes.append("GPU at %s: no new jobs start next to running ones until it cools below %s."
@@ -775,6 +878,11 @@ def _runtime(r: dict) -> Optional[float]:
     return (r["end_ts"] - r["start_ts"]) if r.get("end_ts") and r.get("start_ts") else None
 
 
+def _avg_cores(r: dict) -> Optional[float]:
+    rt = _runtime(r)
+    return r["cpu_s"] / rt if r.get("cpu_s") is not None and rt else None
+
+
 def _waited(r: dict) -> Optional[float]:
     end = r.get("start_ts") or r.get("end_ts")
     return (end - r["submit_ts"]) if end else None
@@ -827,9 +935,16 @@ class LogPage(Gtk.Box):
                   lambda r: r["peak_vram_mb"] or r["torch_peak_mb"], numeric=True,
                   warn=lambda r: bool(r["vram_mb"] and not r["exclusive"] and (r["peak_vram_mb"] or 0) > r["vram_mb"] * 1.1 + 128),
                   tip=lambda r: "estimate %s" % ("whole GPU" if r["exclusive"] else gb(r["vram_mb"])))
-        self._col("Avg GPU use", lambda r: "—" if r["mean_util"] is None else "%d%%" % round(r["mean_util"]),
-                  lambda r: r["mean_util"], numeric=True,
-                  tip=lambda r: "declared %d%%" % r["util"])
+        self._col("Avg GPU use", lambda r: "—" if r["mean_util"] is None or not r.get("gpu", 1)
+                  else "%d%%" % round(r["mean_util"]),
+                  lambda r: r["mean_util"] if r.get("gpu", 1) else None, numeric=True,
+                  tip=lambda r: "declared %d%%" % r["util"] if r.get("gpu", 1) else "a CPU-only job")
+        self._col("Avg cores", lambda r: cores(_avg_cores(r), unit=False), _avg_cores, numeric=True,
+                  warn=lambda r: bool(r.get("cpus") and (_avg_cores(r) or 0) > r["cpus"] * 1.25 + 0.5),
+                  tip=lambda r: "declared %s" % cores(r["cpus"]) if r.get("cpus") is not None else "none declared (1 counted)")
+        self._col("Peak RAM", lambda r: gb(r.get("peak_mem_mb")), lambda r: r.get("peak_mem_mb"), numeric=True,
+                  warn=lambda r: bool(r.get("mem_mb") and (r.get("peak_mem_mb") or 0) > r["mem_mb"] * 1.1 + 128),
+                  tip=lambda r: "estimate %s" % gb(r["mem_mb"]) if r.get("mem_mb") else "no estimate given")
         self._col("Energy", lambda r: fmt_energy_cost(r.get("energy_j"), self.window.energy_cfg()),
                   lambda r: r.get("energy_j"), numeric=True,
                   tip=lambda r: "GPU energy while it ran, shared with jobs running beside it"
@@ -958,8 +1073,8 @@ class ProfilesPage(Gtk.Box):
         page = Adw.PreferencesPage()
         self.group = Adw.PreferencesGroup(
             title="Measured jobs",
-            description="Results of `gpuq profile`: peak VRAM, GPU saturation and runtime, with the "
-                        "`gpuq run` flags they recommend.")
+            description="Results of `gpuq profile`: peak VRAM, GPU saturation, cores, RAM and runtime, with "
+                        "the `gpuq run` flags they recommend.")
         page.add(self.group)
         self.rows = KeyedRows(self.group, self._make, self._update, lambda p: p["id"],
                               "No profiles yet. Measure a job with: gpuq profile -- python train.py --max-steps 20")
@@ -968,9 +1083,16 @@ class ProfilesPage(Gtk.Box):
 
     @staticmethod
     def flags(p: dict) -> str:
-        if not p["rec_vram_mb"]:
+        if p["rec_vram_mb"]:
+            out = "--vram %s --util %d" % (flag_size(p["rec_vram_mb"]), p["rec_util"] or 100)
+        elif p.get("rec_cpus") is not None:
+            out = "--no-gpu"
+        else:
             return ""
-        out = "--vram %s --util %d" % (flag_size(p["rec_vram_mb"]), p["rec_util"] or 100)
+        if p.get("rec_cpus") is not None:
+            out += " --cpus %s" % cores(p["rec_cpus"], unit=False)
+        if p.get("rec_mem_mb"):
+            out += " --mem %s" % flag_size(p["rec_mem_mb"])
         if p["rec_time_s"]:
             out += " --time %s" % flag_dur(p["rec_time_s"])
         return out
@@ -994,9 +1116,12 @@ class ProfilesPage(Gtk.Box):
             argv = (p["cmd"] or "").split()
         name = next((os.path.basename(a) for a in argv if a.endswith(".py")), argv[0] if argv else "?")
         row.set_title("#%d · %s" % (p["id"], name))
-        bits = ["peak %s" % gb(p["peak_vram_mb"] or None),
-                "p90 saturation %s" % ("—" if p["util_p90"] is None else "%d%%" % p["util_p90"]),
-                dur(p["duration_s"]), ago(p["ts"])]
+        bits = ["CPU only"] if not p.get("gpu", 1) else [
+            "peak %s" % gb(p["peak_vram_mb"] or None),
+            "p90 saturation %s" % ("—" if p["util_p90"] is None else "%d%%" % p["util_p90"])]
+        if p.get("cpus_p90") is not None:
+            bits.append("p90 %s" % cores(p["cpus_p90"]))
+        bits += [dur(p["duration_s"]), ago(p["ts"])]
         if p["truncated"]:
             bits.append("stopped early")
         row.set_subtitle(" · ".join(bits))
@@ -1012,6 +1137,12 @@ class ProfilesPage(Gtk.Box):
                 gb(p["peak_vram_mb"] or None), gb(p["torch_reserved_mb"]), gb(p["torch_alloc_mb"])), False),
             ("GPU saturation", "—" if p["util_mean"] is None else "mean %d%%, p90 %d%%, max %d%%" % (
                 p["util_mean"], p["util_p90"], p["util_max"]), False),
+            ("Cores", "—" if p.get("cpus_mean") is None else "mean %s, p90 %s%s%s" % (
+                cores(p["cpus_mean"], unit=False), cores(p["cpus_p90"], unit=False),
+                ", %d threads at most" % p["threads"] if p.get("threads") else "",
+                "; waited for a CPU %d%% of its ready time" % round(100 * p["cpu_wait"])
+                if p.get("cpu_wait") is not None else ""), False),
+            ("Peak RAM", "%s, private memory of the whole process tree" % gb(p.get("peak_mem_mb")), False),
             ("Thermals", "max %s, max %s%s" % (
                 "—" if p["max_temp_c"] is None else fmt_temp(p["max_temp_c"]),
                 "—" if p["max_power_w"] is None else "%d W" % p["max_power_w"],
@@ -1060,7 +1191,7 @@ class PolicyPage(Gtk.Box):
 
         spin("headroom_mb", "VRAM headroom (MB)", "Always kept free for the desktop and other programs", 0, 8192, 128)
         spin("util_cap", "Saturation budget (%)", "Running jobs' declared GPU use may add up to this", 10, 400, 5)
-        spin("max_running", "Concurrent jobs", "Most queued jobs allowed to run at once", 1, 32, 1)
+        spin("max_running", "Concurrent GPU jobs", "Most queued GPU jobs allowed to run at once", 1, 32, 1)
         spin("max_temp_c", "Thermal hold (°C)", "", 50, 100, 1)
         hold = self.rows["max_temp_c"]
 
@@ -1085,6 +1216,21 @@ class PolicyPage(Gtk.Box):
         rb.connect("clicked", lambda *_: self._restore())
         reset.add_suffix(rb)
         g.add(reset)
+
+        from ..host import ncpu
+        from ..scheduler import CPU_SPARE
+
+        cpu = Adw.PreferencesGroup(
+            title="Cores and RAM",
+            description="Every job needs them: a CPU-only job (gpuq run --no-gpu) only them. What programs outside "
+                        "the queue use counts against them.")
+        page.add(cpu)
+        g, g_gpu = cpu, g
+        spin("cpu_cap", "Cores for jobs", "Logical CPUs the queue may keep busy, outside programs included. "
+             "0: all but %d (%d of %d here)" % (CPU_SPARE, max(1, ncpu() - CPU_SPARE), ncpu()), 0, ncpu(), 0.5, 1)
+        spin("mem_headroom_mb", "RAM headroom (MB)", "Always kept free: a job that would eat into it waits",
+             0, 262144, 512)
+        g = g_gpu
 
         power = Adw.PreferencesGroup(
             title="Electricity",

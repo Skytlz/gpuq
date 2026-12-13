@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -10,12 +11,12 @@ import sys
 import time
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
-from . import config, energy_repair, metrics, procs
+from . import config, energy_repair, host, metrics, procs
 from .db import DB
 from .energy import day_of, day_start, hour_start, split_days, split_hours
 from .nvml import GpuSnapshot, get_probe
-from .scheduler import JobView, Policy, plan, simulate
-from .units import fmt_mb
+from .scheduler import HostLoad, JobView, Policy, host_capacity, plan, simulate
+from .units import fmt_cpus, fmt_mb
 
 TERMINAL = ("done", "failed", "cancelled", "lost", "interrupted")
 
@@ -42,7 +43,7 @@ def in_claude() -> bool:
     return os.environ.get("CLAUDECODE") == "1"
 
 
-def _view(row: sqlite3.Row, actual_mb: int = 0) -> JobView:
+def _view(row: sqlite3.Row, actual_mb: int = 0, actual_cpus: float = 0.0, actual_mem_mb: int = 0) -> JobView:
     return JobView(
         id=row["id"],
         priority=row["priority"],
@@ -54,7 +55,18 @@ def _view(row: sqlite3.Row, actual_mb: int = 0) -> JobView:
         exclusive=bool(row["exclusive"]),
         actual_mb=actual_mb,
         pos=row["queue_pos"],
+        gpu=bool(row["gpu"]),
+        cpus=row["cpus"],
+        mem_mb=row["mem_mb"],
+        actual_cpus=actual_cpus or 0.0,
+        actual_mem_mb=actual_mem_mb or 0,
     )
+
+
+def _running_view(row: sqlite3.Row, actual_mb: Optional[int] = None) -> JobView:
+    """A running job, charged what it uses when that's more than it declared."""
+    return _view(row, row["cur_vram_mb"] or 0 if actual_mb is None else actual_mb,
+                 row["cur_cpus"] or 0.0, row["cur_mem_mb"] or 0)
 
 
 def _waiting(c: sqlite3.Connection) -> List[sqlite3.Row]:
@@ -285,6 +297,112 @@ def _record_gpu(c: sqlite3.Connection, snap: GpuSnapshot, queued_mb: int) -> Non
         c.execute("DELETE FROM gpu_samples WHERE ts < ?", (snap.ts - GPU_SAMPLE_KEEP_S,))
 
 
+# ----------------------------------------------------------- cores and RAM
+OUTSIDE_TAU_S = 30.0       # the load outside the queue is averaged over about this long
+JOB_CPU_TAU_S = 10.0       # a job's cores, likewise
+MEASURE_EVERY_S = 1.0      # jobs' process trees are read at most this often, whichever client does it
+OUTSIDE_STALE_S = 15.0     # an average older than this is renewed before it is used
+HOST_SAMPLE_EVERY_S = 5.0  # host_samples, like gpu_samples
+HOST_SAMPLE_KEEP_S = 25 * 3600
+
+
+def _ewma(prev: Optional[float], x: float, dt: float, tau: float) -> float:
+    if prev is None or dt <= 0:
+        return x
+    return prev + (x - prev) * (1.0 - math.exp(-min(dt, 10 * tau) / tau))
+
+
+def _job_pids(row: sqlite3.Row, table: Dict[int, Tuple[int, int]]) -> set:
+    roots = [p for p, st in ((row["pid"], row["pid_start"]), (row["child_pid"], row["child_start"]))
+             if p and procs.is_alive(p, st)]
+    return host.tree(roots, table)
+
+
+def _measure_jobs(c: sqlite3.Connection, running: List[sqlite3.Row], now: float,
+                  force: bool = False) -> Dict[int, Tuple[float, int]]:
+    """Read the running jobs' process trees (at most every MEASURE_EVERY_S, by any client,
+    unless ``force``): their cores, CPU time and memory go into their rows. Returns
+    {job id: (cores, RAM MiB)} for every running job, as measured or as last stored."""
+    out = {r["id"]: (r["cur_cpus"] or 0.0, r["cur_mem_mb"] or 0) for r in running}
+    if not running or not host.LINUX:
+        return out
+    last = _qs_get(c, "jobs_measured_ts")
+    if not force and last is not None and 0 <= now - float(last) < MEASURE_EVERY_S:
+        return out
+    _qs_set(c, "jobs_measured_ts", repr(now))
+    table = host.process_table()
+    trees = {r["id"]: _job_pids(r, table) for r in running}
+    for r in running:
+        pids = trees[r["id"]]
+        if not pids or any(o != r["id"] and pids <= t for o, t in trees.items() if len(t) > len(pids)):
+            continue  # started inside another job (`gpuq run` or the guard in its tree): counted there
+        raw, mem = host.tree_cpu_s(pids, table), host.tree_mem_mb(pids)
+        cur, used = r["cur_cpus"], r["cpu_s"] or 0.0
+        last_raw, last_ts = r["cpu_raw_s"], r["cpu_raw_ts"]
+        if last_raw is not None and last_ts is not None and now - last_ts < 0.2 and not force:
+            continue
+        if last_raw is not None and last_ts is not None and now > last_ts:
+            # A process that left the tree (reparented when its parent died) takes its
+            # time with it: never count backwards.
+            used_now = max(0.0, raw - last_raw)
+            cur = _ewma(cur, used_now / (now - last_ts), now - last_ts, JOB_CPU_TAU_S)
+            used += used_now
+        # The first reading is the baseline: what the processes used before the job
+        # started (the guard's program before its first CUDA use, gpuq's own wait) isn't the job's.
+        c.execute(
+            """UPDATE jobs SET cpu_raw_s=?, cpu_raw_ts=?, cur_cpus=?, cpu_s=?, cur_mem_mb=?,
+                   peak_mem_mb=MAX(COALESCE(peak_mem_mb, 0), ?) WHERE id=?""",
+            (raw, now, cur, used, mem, mem, r["id"]),
+        )
+        out[r["id"]] = (cur or 0.0, mem)
+    return out
+
+
+def _baseline(c: sqlite3.Connection, ids: List[int], now: float) -> None:
+    """Jobs that have just started: what their processes used before (gpuq's own wait, the
+    guard's program before its first CUDA use) isn't theirs, so it is read now, as the base."""
+    if ids and host.LINUX:
+        rows = c.execute("SELECT * FROM jobs WHERE state='running' AND cpu_raw_ts IS NULL AND id IN (%s)"
+                         % ",".join("?" * len(ids)), list(ids)).fetchall()
+        if rows:
+            _measure_jobs(c, rows, now, force=True)
+
+
+def _host_load(c: sqlite3.Connection, hr: Optional[host.HostReading],
+               jobs_now: Dict[int, Tuple[float, int]]) -> Optional[HostLoad]:
+    """The load outside the queue: what the whole computer uses less what the queue's jobs
+    use. Cores are averaged over OUTSIDE_TAU_S in queue_state, shared by every client, so
+    one busy second doesn't hold a job back and one quiet second doesn't let a pile start."""
+    if hr is None:
+        return None
+    q_cpus = sum(v[0] for v in jobs_now.values())
+    q_mem = sum(v[1] for v in jobs_now.values())
+    avg = _qs_get(c, "outside_cpus")
+    avg = float(avg) if avg is not None else None
+    if hr.busy_cpus is not None:
+        ts = _qs_get(c, "outside_ts")
+        dt = hr.ts - float(ts) if ts is not None else None
+        if avg is None or dt is None or dt >= 0.5:
+            avg = _ewma(avg, max(0.0, hr.busy_cpus - q_cpus), dt or 0.0, OUTSIDE_TAU_S)
+            _qs_set(c, "outside_cpus", repr(avg))
+            _qs_set(c, "outside_ts", repr(hr.ts))
+        _record_host(c, hr, q_cpus, q_mem)
+    return HostLoad(ncpu=hr.ncpu, outside_cpus=avg or 0.0, mem_total_mb=hr.mem_total_mb,
+                    outside_mem_mb=max(0, hr.mem_used_mb - q_mem))
+
+
+def _record_host(c: sqlite3.Connection, hr: host.HostReading, q_cpus: float, q_mem: int) -> None:
+    gap = HOST_SAMPLE_EVERY_S - 0.25
+    cur = c.execute(
+        """INSERT INTO host_samples (ts, ncpu, busy_cpus, queued_cpus, mem_total_mb, mem_used_mb, queued_mem_mb)
+           SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS
+             (SELECT 1 FROM host_samples WHERE ts > ? AND ts < ?)""",
+        (hr.ts, hr.ncpu, hr.busy_cpus, q_cpus, hr.mem_total_mb, hr.mem_used_mb, q_mem, hr.ts - gap, hr.ts + gap),
+    )
+    if cur.rowcount:
+        c.execute("DELETE FROM host_samples WHERE ts < ?", (hr.ts - HOST_SAMPLE_KEEP_S,))
+
+
 def _summarize(c: sqlite3.Connection, job_id: int) -> None:
     """Fold a job's usage samples into its row (peak VRAM, mean utilization)."""
     c.execute(
@@ -304,6 +422,24 @@ class Queue:
         self.db = db or DB()
         self.policy = Policy.from_config(self.cfg)
         self.probe = get_probe(int(self.cfg.get("device_index", 0)))
+        self.host = host.HostProbe()
+        self.last_host: Optional[HostLoad] = None
+        self.last_reading: Optional[host.HostReading] = None
+
+    def read_host(self) -> Optional[host.HostReading]:
+        """The computer's CPU and RAM now. When the shared average of the load outside the
+        queue is old (no gpuq process has looked lately) and this process can't tell the
+        busy cores from a recent reading of its own, it takes two readings 0.25 s apart."""
+        hr = self.host.read()
+        if hr is not None and hr.busy_cpus is None:
+            try:
+                ts = _qs_get(self.db.conn, "outside_ts")
+            except sqlite3.OperationalError:
+                ts = None
+            if ts is None or hr.ts - float(ts) > OUTSIDE_STALE_S:
+                hr = self.host.read(settle=0.25)
+        self.last_reading = hr
+        return hr
 
     def reload_config(self) -> None:
         """Pick up policy changes made by `gpuq config` or the GUI."""
@@ -325,15 +461,22 @@ class Queue:
         pid: Optional[int] = None,
         note: Optional[str] = None,
         log_path: Optional[str] = None,
+        gpu: bool = True,
+        cpus: Optional[float] = None,
+        mem_mb: Optional[int] = None,
     ) -> int:
+        """Queue a job. ``gpu`` False: a CPU-only job (its VRAM and saturation are 0, and
+        it never takes the whole GPU). ``cpus``/``mem_mb``: the cores and RAM it needs."""
         pid = pid or os.getpid()
+        if not gpu:
+            vram_mb, util, exclusive = 0, 0, False
         with self.db.tx() as c:
             cur = c.execute(
                 """INSERT INTO jobs (name, cmd, cwd, source, state, priority, exclusive, vram_mb, util,
-                                     time_s, submit_ts, pid, pid_start, claude, note, log_path)
-                   VALUES (?,?,?,?, 'waiting', ?,?,?,?,?,?,?,?,?,?,?)""",
+                                     time_s, submit_ts, pid, pid_start, claude, note, log_path, gpu, cpus, mem_mb)
+                   VALUES (?,?,?,?, 'waiting', ?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, cmd, os.getcwd(), source, priority, int(exclusive), vram_mb, util, time_s,
-                 time.time(), pid, procs.start_time(pid), int(in_claude()), note, log_path),
+                 time.time(), pid, procs.start_time(pid), int(in_claude()), note, log_path, int(gpu), cpus, mem_mb),
             )
             jid = int(cur.lastrowid)
             # Place it after the last waiting job of equal or higher priority.
@@ -396,6 +539,7 @@ class Queue:
 
     def schedule_pass(self) -> Tuple[GpuSnapshot, List[int]]:
         """Reap dead jobs, refresh measurements, admit whatever fits. Returns admitted ids."""
+        hr = self.read_host()  # (first: it may wait a moment, and the GPU's reading should be fresh)
         snap = self.probe.snapshot()
         with self.db.tx() as c:
             restarted = self._note_boot(c)
@@ -413,38 +557,47 @@ class Queue:
             for pid, jid in owner.items():
                 if pid in snap.proc_util:
                     sm[jid] = min(100, sm.get(jid, 0) + snap.proc_util[pid])
+            jobs_now = _measure_jobs(c, running, time.time())
             for r in running:
                 mb = usage[r["id"]]
                 c.execute(
                     "UPDATE jobs SET cur_vram_mb=?, peak_vram_mb=MAX(COALESCE(peak_vram_mb,0), ?) WHERE id=?",
                     (mb, mb, r["id"]),
                 )
-                if snap.source != "none":
+                if snap.source != "none" or hr is not None:
                     # At most one sample per job every SAMPLE_EVERY_S, whichever client records it.
-                    sm_util = sm.get(r["id"], 0 if (snap.proc_util and mb) else None)
+                    gpu_ok = snap.source != "none"
+                    sm_util = sm.get(r["id"], 0 if (snap.proc_util and mb) else None) if gpu_ok else None
+                    cpus, mem = jobs_now.get(r["id"], (None, None))
+                    ts = snap.ts if gpu_ok else hr.ts
                     c.execute(
-                        """INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util)
-                           SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
+                        """INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util, cpus, mem_mb)
+                           SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS
                              (SELECT 1 FROM job_samples WHERE job_id=? AND ts > ?)""",
-                        (r["id"], snap.ts, mb, sm_util, snap.util, r["id"], snap.ts - SAMPLE_EVERY_S + 0.25),
+                        (r["id"], ts, mb if gpu_ok else None, sm_util, snap.util if gpu_ok else None,
+                         round(cpus, 3) if cpus is not None and hr is not None else None,
+                         mem if hr is not None else None, r["id"], ts - SAMPLE_EVERY_S + 0.25),
                     )
             if snap.source != "none":
                 _record_gpu(c, snap, sum(usage[r["id"]] for r in running))
-                _account_energy(c, snap, running, sm if snap.proc_util else {})
+                _account_energy(c, snap, [r for r in running if r["gpu"]], sm if snap.proc_util else {})
+            self.last_host = _host_load(c, hr, jobs_now)
             if not waiting or _qs_get(c, "paused") == "1":
                 return snap, []
             now = time.time()
             admit = plan(
                 now,
-                [_view(r, usage[r["id"]]) for r in running],
+                [_view(r, usage[r["id"]], *jobs_now.get(r["id"], (0.0, 0))) for r in running],
                 [_view(w) for w in waiting],
                 snap.total_mb,
                 snap.used_mb,
                 snap.temp_c,
                 self.policy,
+                self.last_host,
             )
             for jid in admit:
                 c.execute("UPDATE jobs SET state='running', start_ts=? WHERE id=? AND state='waiting'", (now, jid))
+            _baseline(c, admit, now)
             return snap, admit
 
     def position(self, job_id: int) -> Tuple[int, int]:
@@ -502,11 +655,17 @@ class Queue:
         """Record a job's end. ``interrupted``: its gpuq process was told to stop (shutdown,
         logout, a closed terminal), not by `gpuq cancel`."""
         drop_spec(job_id)
+        try:  # the CPU time since the last pass: its processes have ended, into ours (we waited for them)
+            with self.db.tx() as c:
+                _measure_jobs(c, c.execute("SELECT * FROM jobs WHERE id=? AND state='running'", (job_id,)).fetchall(),
+                              time.time(), force=True)
+        except sqlite3.OperationalError:
+            pass
         try:  # the energy since the last pass still belongs to the job
             snap = self.probe.snapshot()
             if snap.source != "none":
                 with self.db.tx() as c:
-                    _account_energy(c, snap, c.execute("SELECT * FROM jobs WHERE state='running'").fetchall(), {})
+                    _account_energy(c, snap, c.execute("SELECT * FROM jobs WHERE state='running' AND gpu").fetchall(), {})
         except sqlite3.OperationalError:
             pass
         state = "done" if exit_code in (0, None) else ("interrupted" if interrupted else "failed")
@@ -638,6 +797,7 @@ class Queue:
                 (time.time(), reason, reason, job_id),
             )
             _qs_set(c, "start_by_hand", None)
+            _baseline(c, [job_id], time.time())
         msg = "started ahead of the queue"
         if running:
             msg += ", next to %d running job%s" % (running, "" if running == 1 else "s")
@@ -650,6 +810,17 @@ class Queue:
                             % (fmt_mb(row["vram_mb"]), fmt_mb(max(0, free))))
         if row["source"] == "profile" and running:
             warnings.append("it is a profiling run: the jobs running next to it skew its measurements")
+        try:  # the cores and RAM now, this job counted
+            self.schedule_pass()
+        except sqlite3.OperationalError:
+            pass
+        st = self._host_status(self.db.conn.execute("SELECT * FROM jobs WHERE state='running'").fetchall())
+        if st is not None and st["free_cpus"] < -0.5:
+            warnings.append("the computer's cores are oversubscribed by %s: every job on them runs slower"
+                            % fmt_cpus(-st["free_cpus"]))
+        if st is not None and st["free_mem_mb"] < 0:
+            warnings.append("it may need %s more RAM than is free beyond the headroom: if RAM runs out, the "
+                            "kernel stops a program" % fmt_mb(-st["free_mem_mb"]))
         return msg, warnings
 
     def energy_summary(self) -> dict:
@@ -745,7 +916,62 @@ class Queue:
         return None
 
     # ------------------------------------------------------------------ views
-    def status(self) -> dict:
+    def _host_status(self, running: List[sqlite3.Row]) -> Optional[dict]:
+        """The computer's cores and RAM as the last pass saw them (None: unknown here)."""
+        hl, hr = self.last_host, self.last_reading
+        if hl is None or hr is None:
+            return None
+        q_cpus = sum(r["cur_cpus"] or 0.0 for r in running)
+        q_mem = sum(r["cur_mem_mb"] or 0 for r in running)
+        cpus_left, mem_left = host_capacity(hl, self.policy)
+        load = [_running_view(r) for r in running]
+        busy = hr.busy_cpus
+        if busy is None:  # another gpuq process read it a moment ago: its sample
+            row = self.db.conn.execute("SELECT busy_cpus FROM host_samples WHERE ts > ? ORDER BY ts DESC LIMIT 1",
+                                       (hr.ts - OUTSIDE_STALE_S,)).fetchone()
+            busy = row[0] if row else None
+        return {
+            "ncpu": hl.ncpu,
+            "cpu_cap": self.policy.cores(hl.ncpu),
+            "busy_cpus": busy,
+            "queued_cpus": q_cpus,
+            "outside_cpus": hl.outside_cpus,
+            "free_cpus": cpus_left - sum(j.charge_cpus() for j in load),
+            "psi_some": hr.psi_some,
+            "mem_total_mb": hl.mem_total_mb,
+            "mem_used_mb": hr.mem_used_mb,
+            "queued_mem_mb": q_mem,
+            "outside_mem_mb": hl.outside_mem_mb,
+            "free_mem_mb": mem_left - sum(j.charge_mem() for j in load),
+            "mem_headroom_mb": self.policy.mem_headroom_mb,
+        }
+
+    def host_history(self, since: float) -> List[tuple]:
+        """The computer's samples newer than ``since``, oldest first: (ts, ncpu, busy_cpus,
+        queued_cpus, mem_total_mb, mem_used_mb, queued_mem_mb)."""
+        return [tuple(r) for r in self.db.conn.execute(
+            """SELECT ts, ncpu, busy_cpus, queued_cpus, mem_total_mb, mem_used_mb, queued_mem_mb
+               FROM host_samples WHERE ts > ? ORDER BY ts""", (since,))]
+
+    def busiest_outside(self, running: List[sqlite3.Row], settle: float = 0.3) -> list:
+        """What keeps the CPU busy outside the queue now (host.busiest), over the time since
+        this process last looked, or over ``settle`` seconds the first time."""
+        if not host.LINUX:
+            return []
+        before, t0 = getattr(self, "_proc_table", None) or ({}, 0.0)
+        if not before or not 0.3 <= time.time() - t0 <= 60:
+            before, t0 = host.process_table(), time.time()
+            time.sleep(settle)
+        after, t1 = host.process_table(), time.time()
+        self._proc_table = (after, t1)
+        mine = set()
+        for r in running:
+            mine |= _job_pids(r, after)
+        return host.busiest(before, after, t1 - t0, mine)
+
+    def status(self, busiest: bool = False) -> dict:
+        """The queue, the GPU and the computer. ``busiest``: also what keeps the CPU busy
+        outside the queue (a second reading of every process, so not for every poll)."""
         snap, _ = self.schedule_pass()
         conn = self.db.conn
         running = conn.execute("SELECT * FROM jobs WHERE state='running' ORDER BY start_ts").fetchall()
@@ -754,11 +980,12 @@ class Queue:
         qstate = self.queue_state()
         eta = {} if qstate["paused"] else simulate(
             now,
-            [_view(r, r["cur_vram_mb"] or 0) for r in running],
+            [_running_view(r) for r in running],
             [_view(w) for w in waiting if not w["parked_ts"]],
             snap.total_mb,
             snap.used_mb,
             self.policy,
+            self.last_host,
         )
         queued_actual = sum(r["cur_vram_mb"] or 0 for r in running)
         _usage, owner = _attribute(snap, running)
@@ -794,6 +1021,8 @@ class Queue:
                 "ts": snap.ts,
             },
             "processes": processes,
+            "host": self._host_status(running),
+            "busiest": self.busiest_outside(running) if busiest else None,
             "queue": qstate,
             "energy": self.energy_summary(),
             "policy": dict(self.policy.__dict__),

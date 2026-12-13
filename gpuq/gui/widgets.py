@@ -22,6 +22,16 @@ def gb(mb: Optional[float]) -> str:
     return "%.1f GB" % (mb / 1024) if mb >= 1024 else "%d MB" % round(mb)
 
 
+def cores(n: Optional[float], unit: bool = True) -> str:
+    """4 -> '4 cores', 1 -> '1 core', 1.5 -> '1.5 cores' (``unit`` False: the number alone)."""
+    from ..units import fmt_cpus
+
+    if n is None:
+        return "—"
+    text = fmt_cpus(n)
+    return text if not unit else "%s core%s" % (text, "" if text == "1" else "s")
+
+
 def dur(s: Optional[float]) -> str:
     if s is None:
         return "—"

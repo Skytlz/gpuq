@@ -17,10 +17,15 @@ DEFAULTS: Dict[str, Any] = {
     "headroom_mb": 512,
     # Sum of declared utilization (%) of co-running jobs may not exceed this.
     "util_cap": 100,
-    # Hard cap on concurrently running queued jobs.
+    # Hard cap on concurrently running queued GPU jobs (CPU-only jobs are limited by cores).
     "max_running": 4,
     # Do not start *additional* jobs while the GPU is at/above this temperature.
     "max_temp_c": 83,
+    # Cores the queue's jobs may keep busy, with what programs outside the queue use counted
+    # against it (0: all logical CPUs but two, kept for the desktop and interactive work).
+    "cpu_cap": 0.0,
+    # RAM always left free (MiB): a job that would eat into it waits.
+    "mem_headroom_mb": 4096,
     # Let short jobs jump ahead if they finish before the blocked head job could start.
     "backfill": True,
     # Seconds between scheduling polls of a waiting client.

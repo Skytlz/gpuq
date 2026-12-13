@@ -16,11 +16,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 from .. import config  # noqa: E402
-from ..units import parse_duration_s, parse_size_mb, parse_util  # noqa: E402
+from ..units import fmt_cpus, parse_cpus, parse_duration_s, parse_size_mb, parse_util  # noqa: E402
 from .charts import Series, TimeChart, color  # noqa: E402
 from .poller import load_samples  # noqa: E402
 from .training import DEFAULT_SMOOTHING, TrainingSection  # noqa: E402
-from .widgets import SOURCE, ChartCard, StatTile, clock, detail_row, dur, gb, label  # noqa: E402
+from .widgets import SOURCE, ChartCard, StatTile, clock, cores, detail_row, dur, gb, label  # noqa: E402
 from ..energy import fmt_cost, fmt_energy  # noqa: E402
 
 # ------------------------------------------------------------- app prefs
@@ -103,7 +103,11 @@ class JobDetailsDialog(Adw.Dialog):
         self.t_result, self.t_runtime = StatTile("Result"), StatTile("Runtime")
         self.t_vram, self.t_util = StatTile("Peak VRAM"), StatTile("Average GPU use")
         self.t_energy = StatTile("Energy")
-        for t in (self.t_result, self.t_runtime, self.t_vram, self.t_util, self.t_energy):
+        self.t_cpus, self.t_mem = StatTile("Average cores"), StatTile("Peak RAM")
+        self.gpu_job = bool(job.get("gpu", 1))
+        shown = [self.t_result, self.t_runtime] + ([self.t_vram, self.t_util] if self.gpu_job else []) + [
+            self.t_cpus, self.t_mem] + ([self.t_energy] if self.gpu_job else [])
+        for t in shown:
             child = Gtk.FlowBoxChild(focusable=False)
             child.set_child(t)
             tiles.append(child)
@@ -118,8 +122,17 @@ class JobDetailsDialog(Adw.Dialog):
         self.card_util = ChartCard("GPU use", self.c_util, [
             (lambda: color("series", 0), "This job (SM %)", ""),
             (lambda: color("series", 1), "Whole GPU", "")])
-        box.append(self.card_vram)
-        box.append(self.card_util)
+        self.c_cpus = TimeChart("Cores this job kept busy over its run", lambda v: cores(v, unit=False),
+                                axis_mode="elapsed", gap_s=12, height=160)
+        self.c_mem = TimeChart("RAM of this job over its run", lambda v: "%g GB" % round(v, 1),
+                               axis_mode="elapsed", gap_s=12, height=160)
+        self.card_cpus = ChartCard("Cores", self.c_cpus)
+        self.card_mem = ChartCard("RAM", self.c_mem)
+        if self.gpu_job:
+            box.append(self.card_vram)
+            box.append(self.card_util)
+        box.append(self.card_cpus)
+        box.append(self.card_mem)
         self.no_samples = label("", ["dim-label"], wrap=True)
         self.no_samples.set_visible(False)
         box.append(self.no_samples)
@@ -136,8 +149,12 @@ class JobDetailsDialog(Adw.Dialog):
             ("Working directory", j["cwd"] or "", False),
             ("Submitted by", "%s%s" % (SOURCE.get(j["source"], j["source"]), " · from a Claude Code session" if j["claude"] else ""), False),
             ("Timeline", "submitted %s · started %s · ended %s" % (clock(j["submit_ts"]), clock(j.get("start_ts")), clock(j.get("end_ts"))), False),
-            ("Estimates", "%s · %d%% · %s · priority %d" % ("whole GPU" if j["exclusive"] else gb(j["vram_mb"]), j["util"],
-                                                            dur(j["time_s"]) if j["time_s"] else "no time estimate", j["priority"]), False),
+            ("Estimates", "%s%s%s · %s · priority %d" % (
+                ("%s · %d%% · " % ("whole GPU" if j["exclusive"] else gb(j["vram_mb"]), j["util"]))
+                if self.gpu_job else "CPU only · ",
+                cores(j["cpus"]) if j.get("cpus") is not None else "1 core (not given)",
+                " · RAM %s" % gb(j["mem_mb"]) if j.get("mem_mb") else "",
+                dur(j["time_s"]) if j["time_s"] else "no time estimate", j["priority"]), False),
             ("Torch allocator peak", gb(j["torch_peak_mb"]), False),
             ("Exit code", "—" if j.get("exit_code") is None else str(j["exit_code"]), False),
         ]
@@ -255,6 +272,31 @@ class JobDetailsDialog(Adw.Dialog):
                 "(gpuq run / profile, a waiting job, gpuq status, or this app)." if not err else "Could not load samples: %s" % err)
         self.card_vram.set_visible(bool(samples))
         self.card_util.set_visible(bool(samples))
+        # cores and RAM
+        cpu_s = [s for s in samples if s.get("cpus") is not None]
+        cts = [s["ts"] for s in cpu_s]
+        want = j.get("cpus")
+        top = max([s["cpus"] for s in cpu_s] + [want or 0, 1.0])
+        self.c_cpus.y_range = (0, top * 1.15)
+        self.c_cpus.threshold = (want, "estimate %s" % cores(want)) if want else None
+        self.c_cpus.set_data([Series("Cores", 0, list(zip(cts, (s["cpus"] for s in cpu_s))),
+                                     fmt=lambda v: cores(v))], t_range=(start, end))
+        mem_est = j.get("mem_mb")
+        peak_mem = max([s["mem_mb"] or 0 for s in cpu_s] + [(row or j).get("peak_mem_mb") or 0])
+        self.c_mem.y_range = (0, max(peak_mem, mem_est or 0, 256) * 1.15 / 1024)
+        self.c_mem.threshold = (mem_est / 1024, "estimate %s" % gb(mem_est)) if mem_est else None
+        self.c_mem.set_data([Series("RAM", 0, list(zip(cts, ((s["mem_mb"] or 0) / 1024 for s in cpu_s))),
+                                    fmt=lambda v: "%.1f GB" % v)], t_range=(start, end))
+        self.card_cpus.set_visible(bool(cpu_s))
+        self.card_mem.set_visible(bool(cpu_s))
+        src = row or j
+        ran = (src.get("end_ts") or time.time()) - src["start_ts"] if src.get("start_ts") else None
+        avg = src["cpu_s"] / ran if src.get("cpu_s") is not None and ran else None
+        self.t_cpus.update(cores(avg, unit=False) if avg is not None else "—",
+                           "declared %s" % cores(want) if want is not None else "none declared (1 counted)",
+                           "dialog-warning-symbolic" if want and avg and avg > want * 1.25 + 0.5 else None)
+        self.t_mem.update(gb(peak_mem or None), "estimate %s" % gb(mem_est) if mem_est else "no estimate given",
+                          "dialog-warning-symbolic" if mem_est and peak_mem > mem_est * 1.1 + 128 else None)
 
 
 # ------------------------------------------------------------- new job
@@ -263,11 +305,14 @@ class JobDetailsDialog(Adw.Dialog):
 def job_args(argv: List[str], name: str, log: str, *, profile: bool = False, max_time_min: int = 5,
              extrapolate: str = "", priority: int = 0, now: bool = False, from_profile: Optional[int] = None,
              vram_mb: Optional[int] = None, util: Optional[int] = None, time_s: Optional[float] = None,
-             tb_dir: Optional[str] = None) -> List[str]:
+             tb_dir: Optional[str] = None, no_gpu: bool = False, cpus: Optional[float] = None,
+             mem_mb: Optional[int] = None) -> List[str]:
     """The arguments after `gpuq` that queue command ``argv``: `gpuq profile` (``profile``)
-    or `gpuq run` with the New Job dialog's settings."""
+    or `gpuq run` with the New Job dialog's settings. ``no_gpu``: a CPU-only job."""
     if profile:
         args = ["profile", "--name", name, "--max-time", "%dm" % max_time_min]
+        if no_gpu:
+            args += ["--no-gpu"]
         if extrapolate:
             args += ["--extrapolate", extrapolate]
     else:
@@ -277,10 +322,16 @@ def job_args(argv: List[str], name: str, log: str, *, profile: bool = False, max
         if from_profile is not None:
             args += ["--from-profile", str(from_profile)]
         else:
-            if vram_mb is not None:
+            if no_gpu:
+                args += ["--no-gpu"]
+            if vram_mb is not None and not no_gpu:
                 args += ["--vram", "%dM" % vram_mb]
-            if util is not None:
+            if util is not None and not no_gpu:
                 args += ["--util", str(util)]
+            if cpus is not None:
+                args += ["--cpus", fmt_cpus(cpus)]
+            if mem_mb is not None:
+                args += ["--mem", "%dM" % mem_mb]
             if time_s is not None:
                 args += ["--time", "%ds" % time_s]
         if tb_dir:
@@ -339,12 +390,16 @@ class NewJobDialog(Adw.Dialog):
             ["Measure it first (gpuq profile)", "Run it (gpuq run)"]))
         self.mode.set_selected(1 if profiles else 0)
         self.mode.connect("notify::selected", lambda *_: self._mode_changed())
-        for w in (self.cmd, self.name, self.dir_row, self.tb_row, self.mode):
+        self.gpu = Adw.SwitchRow(title="Uses the GPU",
+                                 subtitle="Off: a CPU job, which waits for cores and RAM only")
+        self.gpu.set_active(True)
+        self.gpu.connect("notify::active", lambda *_: self._mode_changed())
+        for w in (self.cmd, self.name, self.dir_row, self.tb_row, self.mode, self.gpu):
             g.add(w)
         page.add(g)
 
         self.g_prof = Adw.PreferencesGroup(title="Measurement",
-                                           description="Runs exclusively. Profile a SHORT version (a few steps), not the full run.")
+                                           description="Runs alone. Profile a SHORT version (a few steps), not the full run.")
         self.extrap = Adw.EntryRow(title="Extrapolate RUN/TOTAL, e.g. 20/5000 (optional)")
         self.extrap.connect("changed", lambda *_: self._validate())
         self.max_time = Adw.SpinRow.new_with_range(1, 120, 1)
@@ -355,15 +410,20 @@ class NewJobDialog(Adw.Dialog):
         page.add(self.g_prof)
 
         self.g_run = Adw.PreferencesGroup(title="Estimates",
-                                          description="From a profile, or entered by hand. Without VRAM the job gets the whole GPU.")
-        labels = ["Enter by hand"] + ["#%d · %s" % (p["id"], (p["cmd"] or "")[-50:]) for p in profiles if p["rec_vram_mb"]]
-        self.prof_ids = [None] + [p["id"] for p in profiles if p["rec_vram_mb"]]
+                                          description="From a profile, or entered by hand. Without VRAM the job gets "
+                                                      "the whole GPU; without cores it counts as one.")
+        usable = [p for p in profiles if p["rec_vram_mb"] or p.get("rec_cpus") is not None]
+        labels = ["Enter by hand"] + ["#%d · %s%s" % (p["id"], "CPU · " if not p["rec_vram_mb"] else "",
+                                                     (p["cmd"] or "")[-50:]) for p in usable]
+        self.prof_ids = [None] + [p["id"] for p in usable]
         self.from_prof = Adw.ComboRow(title="Use profile", model=Gtk.StringList.new(labels))
         self.from_prof.connect("notify::selected", lambda *_: self._validate())
         self.vram = Adw.EntryRow(title="Peak VRAM, e.g. 3.5G")
         self.util = Adw.EntryRow(title="GPU saturation %, e.g. 60")
         self.tim = Adw.EntryRow(title="Runtime, e.g. 25m")
-        for w in (self.vram, self.util, self.tim):
+        self.cpus = Adw.EntryRow(title="Cores it keeps busy, e.g. 8")
+        self.mem = Adw.EntryRow(title="Peak RAM, e.g. 6G")
+        for w in (self.vram, self.util, self.cpus, self.mem, self.tim):
             w.connect("changed", lambda *_: self._validate())
         self.prio = Adw.SpinRow.new_with_range(-10, 10, 1)
         self.prio.set_title("Priority")
@@ -373,7 +433,7 @@ class NewJobDialog(Adw.Dialog):
                                  subtitle="Don't wait for room: start even if other jobs are running. "
                                           "gpuq won't check that it fits.")
         self.now.connect("notify::active", lambda *_: self._mode_changed())
-        for w in (self.from_prof, self.vram, self.util, self.tim, self.prio, self.now):
+        for w in (self.from_prof, self.vram, self.util, self.cpus, self.mem, self.tim, self.prio, self.now):
             self.g_run.add(w)
         page.add(self.g_run)
         tv.set_content(page)
@@ -410,6 +470,11 @@ class NewJobDialog(Adw.Dialog):
         self.g_run.set_visible(run)
         self.g_prof.set_visible(not run)
         self.submit.set_label("Start" if run and self.now.get_active() else "Queue")
+        gpu = self.gpu.get_active()
+        self.vram.set_visible(gpu)
+        self.util.set_visible(gpu)
+        self.g_prof.set_description("Runs alone: %s. Profile a SHORT version (a few steps), not the full run."
+                                    % ("the whole GPU and the cores" if gpu else "every core the queue hands out"))
         self._validate()
 
     def _parsed(self):
@@ -423,7 +488,10 @@ class NewJobDialog(Adw.Dialog):
             errors["cmd"] = True
         if self.mode.get_selected() == 1 and self.prof_ids[self.from_prof.get_selected()] is None:
             for key, row, fn in (("vram", self.vram, parse_size_mb), ("util", self.util, parse_util),
+                                 ("cpus", self.cpus, parse_cpus), ("mem", self.mem, parse_size_mb),
                                  ("time", self.tim, parse_duration_s)):
+                if key in ("vram", "util") and not self.gpu.get_active():
+                    continue
                 txt = row.get_text().strip()
                 if txt:
                     try:
@@ -441,10 +509,11 @@ class NewJobDialog(Adw.Dialog):
 
     def _validate(self) -> None:
         out, errors = self._parsed()
-        for key, row in (("vram", self.vram), ("util", self.util), ("time", self.tim), ("extrap", self.extrap)):
+        for key, row in (("vram", self.vram), ("util", self.util), ("cpus", self.cpus), ("mem", self.mem),
+                         ("time", self.tim), ("extrap", self.extrap)):
             (row.add_css_class if errors.get(key) else row.remove_css_class)("error")
         manual = self.prof_ids[self.from_prof.get_selected()] is None
-        for row in (self.vram, self.util, self.tim):
+        for row in (self.vram, self.util, self.cpus, self.mem, self.tim):
             row.set_sensitive(manual)
         self.submit.set_sensitive(not errors)
 
@@ -466,7 +535,8 @@ class NewJobDialog(Adw.Dialog):
                         max_time_min=self.max_time.get_value(), extrapolate=self.extrap.get_text().strip(),
                         priority=int(self.prio.get_value()), now=self.now.get_active(),
                         from_profile=self.prof_ids[self.from_prof.get_selected()], vram_mb=out.get("vram"),
-                        util=out.get("util"), time_s=out.get("time"), tb_dir=self.tb_dir)
+                        util=out.get("util"), time_s=out.get("time"), tb_dir=self.tb_dir,
+                        no_gpu=not self.gpu.get_active(), cpus=out.get("cpus"), mem_mb=out.get("mem"))
         env = dict(os.environ)
         pp = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if PYHOOK not in pp:

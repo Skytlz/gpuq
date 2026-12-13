@@ -18,12 +18,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Set
 
-from . import config, metrics, procs
+from . import config, host, metrics, procs
 from .client import SAMPLE_EVERY_S, Queue, QueueError, drop_spec, load_spec, log, save_spec
 from .awake import hold as hold_awake
 from .energy import fmt_energy_cost
 from .nvml import Probe
-from .units import ceil_to, flag_dur, flag_size, fmt_dur, fmt_mb, fmt_temp
+from .units import ceil_to, flag_dur, flag_size, fmt_cpus, fmt_dur, fmt_mb, fmt_temp
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
@@ -166,11 +166,22 @@ class Estimate:
     time_s: Optional[float] = None
     exclusive: bool = False
     source: str = "flags"
+    gpu: bool = True              # False: CPU-only (--no-gpu)
+    cpus: Optional[float] = None  # cores (None: not said; counted as one)
+    mem_mb: Optional[int] = None  # RAM
 
     def describe(self) -> str:
+        host_part = ""
+        if self.cpus is not None:
+            host_part += ", %s core%s" % (fmt_cpus(self.cpus), "" if self.cpus == 1 else "s")
+        if self.mem_mb is not None:
+            host_part += ", RAM %s" % fmt_mb(self.mem_mb)
+        if not self.gpu:
+            return "CPU only%s, time %s" % (host_part, fmt_dur(self.time_s))
         if self.exclusive:
-            return "EXCLUSIVE (whole GPU), time %s" % fmt_dur(self.time_s)
-        return "vram %s, util %d%%, time %s" % (fmt_mb(self.vram_mb), self.util or 100, fmt_dur(self.time_s))
+            return "EXCLUSIVE (whole GPU)%s, time %s" % (host_part, fmt_dur(self.time_s))
+        return "vram %s, util %d%%%s, time %s" % (fmt_mb(self.vram_mb), self.util or 100, host_part,
+                                                  fmt_dur(self.time_s))
 
 
 class _Sampler(threading.Thread):
@@ -219,6 +230,64 @@ class _Sampler(threading.Thread):
 
     def mean_util(self) -> Optional[float]:
         return sum(self.util) / len(self.util) if self.util else None
+
+
+class _CpuSampler(threading.Thread):
+    """Samples a job's process tree for the CPU side of a profile: the cores it keeps busy
+    (each second), its private memory, its threads, and how long its threads waited for a
+    CPU while ready to run (contention from other programs)."""
+
+    def __init__(self, roots: Callable[[], Set[int]], interval: float = 0.5):
+        super().__init__(daemon=True)
+        self.roots, self.interval = roots, interval
+        self._halt = threading.Event()
+        self.cores: List[float] = []
+        self.peak_mem_mb = 0
+        self.max_threads = 0
+        self.run_ns = self.wait_ns = 0
+        self._last: Optional[tuple] = None  # (ts, tree CPU seconds, run ns, wait ns)
+
+    def run(self) -> None:
+        while not self._halt.is_set():
+            try:
+                self.sample()
+            except Exception:
+                pass
+            self._halt.wait(self.interval)
+
+    def sample(self) -> None:
+        table = host.process_table()
+        pids = host.tree(self.roots(), table)
+        if not pids:
+            return
+        now = time.time()
+        cpu = host.tree_cpu_s(pids, table)
+        run, wait = host.run_wait_ns(pids)
+        self.peak_mem_mb = max(self.peak_mem_mb, host.tree_mem_mb(pids))
+        self.max_threads = max(self.max_threads, host.tree_threads(pids))
+        if self._last is None:
+            self._last = (now, cpu, run, wait)
+            return
+        t0, c0, r0, w0 = self._last
+        if now - t0 >= 0.95:
+            self.cores.append(max(0.0, cpu - c0) / (now - t0))
+            # Threads come and go: count only the growth of the ones that stayed.
+            if run >= r0 and wait >= w0:
+                self.run_ns += run - r0
+                self.wait_ns += wait - w0
+            self._last = (now, cpu, run, wait)
+
+    def stop(self) -> None:
+        self._halt.set()
+        self.join(timeout=5)
+        try:
+            self.sample()  # the last stretch
+        except Exception:
+            pass
+
+    def wait_share(self) -> Optional[float]:
+        ready = self.run_ns + self.wait_ns
+        return self.wait_ns / ready if ready > 0 else None
 
 
 def _percentile(xs: List[int], q: float) -> Optional[float]:
@@ -380,7 +449,7 @@ def hold_job(jid: int) -> int:
         log("job %d cancelled: %s" % (jid, e))
         return 1
     est = Estimate(vram_mb=row["vram_mb"], util=row["util"], time_s=row["time_s"], exclusive=bool(row["exclusive"]),
-                   source="saved")
+                   source="saved", gpu=bool(row["gpu"]), cpus=row["cpus"], mem_mb=row["mem_mb"])
     state = _wait_for_slot(q, jid, None, background=True)
     if state != "running":
         if not state.startswith(("parked", "handed")):
@@ -414,16 +483,28 @@ def _exit_status(rc: int) -> int:
 # ---------------------------------------------------------------------- run
 
 
-def resolve_estimate(q: Queue, vram, util, time_s, exclusive: bool, from_profile: Optional[int]) -> Estimate:
-    est = Estimate(vram_mb=vram, util=util, time_s=time_s, exclusive=exclusive)
+def resolve_estimate(q: Queue, vram, util, time_s, exclusive: bool, from_profile: Optional[int],
+                     cpus: Optional[float] = None, mem_mb: Optional[int] = None, no_gpu: bool = False) -> Estimate:
+    if no_gpu and (vram is not None or util is not None or exclusive):
+        raise SystemExit("gpuq: --no-gpu is for jobs that don't use the GPU: leave out --vram, --util and --exclusive")
+    est = Estimate(vram_mb=vram, util=util, time_s=time_s, exclusive=exclusive, cpus=cpus, mem_mb=mem_mb,
+                   gpu=not no_gpu)
     if from_profile is not None:
         row = q.db.conn.execute("SELECT * FROM profiles WHERE id=?", (from_profile,)).fetchone()
         if row is None:
             raise SystemExit("gpuq: no profile #%d (see `gpuq profiles`)" % from_profile)
-        est.vram_mb = est.vram_mb if est.vram_mb is not None else row["rec_vram_mb"]
-        est.util = est.util if est.util is not None else row["rec_util"]
+        if est.gpu and vram is None and not exclusive and row["rec_vram_mb"] is None and row["rec_cpus"] is not None:
+            est.gpu = False  # the profiled run never used the GPU
+        if est.gpu:
+            est.vram_mb = est.vram_mb if est.vram_mb is not None else row["rec_vram_mb"]
+            est.util = est.util if est.util is not None else row["rec_util"]
         est.time_s = est.time_s if est.time_s is not None else row["rec_time_s"]
+        est.cpus = est.cpus if est.cpus is not None else row["rec_cpus"]
+        est.mem_mb = est.mem_mb if est.mem_mb is not None else row["rec_mem_mb"]
         est.source = "profile #%d" % from_profile
+    if not est.gpu:
+        est.vram_mb, est.util, est.exclusive = 0, 0, False
+        return est
     if est.vram_mb is None and not est.exclusive:
         est.exclusive = True
         est.source = "default (no --vram)"
@@ -455,10 +536,13 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
     command writes TensorBoard logs to (``gpuq run --tb``)."""
     q = Queue()
     holder = q.holder_for(os.getpid())
-    if holder is not None:
+    if holder is not None and (holder["gpu"] or not est.gpu):
         log("already inside job %d; running directly within its slot" % holder["id"])
         _note_tb_dirs(holder["id"], tb_dirs)
         return _exit_status(subprocess.call(cmd))
+    if holder is not None:  # a GPU job inside a CPU-only one: it still needs its turn on the GPU
+        log("inside CPU-only job %d: this GPU job is queued for the GPU, on that job's cores" % holder["id"])
+        est.cpus, est.mem_mb = 0.0, None  # its processes are that job's: counted there
 
     name = name or default_name(cmd)
     jid = q.submit(
@@ -466,6 +550,7 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
         vram_mb=None if est.exclusive else est.vram_mb, util=100 if est.exclusive else est.util,
         time_s=est.time_s, exclusive=est.exclusive, priority=priority, note=note,
         log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
+        gpu=est.gpu, cpus=est.cpus, mem_mb=est.mem_mb,
     )
     _note_tb_dirs(jid, tb_dirs)
     log("job %d (%s) queued: %s" % (jid, name, est.describe()))
@@ -485,7 +570,9 @@ def run_job(cmd: List[str], *, name: Optional[str], est: Estimate, priority: int
             log("warning: %s" % w)
     if est.exclusive and est.source.startswith("default"):
         log("no estimates given -> exclusive. Measure with `gpuq profile` and pass --vram/--util/--time "
-            "so jobs can share the GPU.")
+            "so jobs can share the GPU (or --no-gpu if it doesn't use the GPU).")
+    elif not est.gpu and est.cpus is None:
+        log("no --cpus given: counted as 1 core. Measure with `gpuq profile --no-gpu` and pass --cpus/--mem.")
     elif est.time_s is None:
         log("no --time given: other jobs cannot backfill around this one and ETAs are unknown.")
 
@@ -524,6 +611,12 @@ def _run_command(q: Queue, jid: int, cmd: List[str], env: dict, est: Estimate, h
     env["GPUQ_JOB_ID"] = str(jid)
     if hard_limit and est.vram_mb and not est.exclusive:
         env["GPUQ_HARD_LIMIT_MB"] = str(est.vram_mb)
+    if est.cpus:  # (0: inside a CPU-only job, whose thread settings it inherits)
+        threads = host.thread_env(env, est.cpus)
+        env.update(threads)
+        if "OMP_NUM_THREADS" in threads:
+            log("job %d: thread pools sized to %s (OMP_NUM_THREADS and the like, and GPUQ_CPUS; set them "
+                "yourself to choose otherwise)" % (jid, threads["GPUQ_CPUS"]))
     t0 = time.time()
     out = _open_log(log_file)
     try:
@@ -592,13 +685,28 @@ def _run_command(q: Queue, jid: int, cmd: List[str], env: dict, est: Estimate, h
         msg += ", peak VRAM %s" % fmt_mb(peak)
         if est.vram_mb and not est.exclusive:
             msg += " (est %s)" % fmt_mb(est.vram_mb)
-    if row is not None and row["mean_util"] is not None:
+    if row is not None and row["mean_util"] is not None and est.gpu:
         msg += ", mean GPU use %.0f%%" % row["mean_util"]
+    cores = row["cpu_s"] / elapsed if row is not None and row["cpu_s"] is not None and elapsed > 0 else None
+    if cores is not None:
+        msg += ", mean %s core%s" % (fmt_cpus(cores), "" if fmt_cpus(cores) == "1" else "s")
+        if est.cpus is not None:
+            msg += " (est %s)" % fmt_cpus(est.cpus)
+    peak_mem = (row["peak_mem_mb"] or 0) if row is not None else 0
+    if peak_mem:
+        msg += ", peak RAM %s" % fmt_mb(peak_mem)
+        if est.mem_mb is not None:
+            msg += " (est %s)" % fmt_mb(est.mem_mb)
     if row is not None and row["energy_j"]:
         msg += ", GPU energy %s" % fmt_energy_cost(row["energy_j"], q.cfg, " ")
     log(msg)
     if est.vram_mb and not est.exclusive and peak > est.vram_mb * 1.1 + 128:
         log("WARNING: job exceeded its VRAM estimate; re-profile and raise --vram next time.")
+    if est.cpus is not None and cores is not None and cores > est.cpus * 1.25 + 0.5:
+        log("WARNING: job kept %s cores busy, more than its --cpus %s; re-profile and raise --cpus next time."
+            % (fmt_cpus(cores), fmt_cpus(est.cpus)))
+    if est.mem_mb is not None and peak_mem > est.mem_mb * 1.1 + 128:
+        log("WARNING: job exceeded its RAM estimate; re-profile and raise --mem next time.")
     if est.time_s and elapsed > est.time_s * 1.25 + 30:
         log("WARNING: job ran %.1fx longer than its --time estimate; update it next time." % (elapsed / est.time_s))
     return _exit_status(rc)
@@ -633,6 +741,14 @@ class ProfileResult:
     rec_vram_mb: Optional[int] = None
     rec_util: Optional[int] = None
     rec_time_s: Optional[float] = None
+    gpu: bool = True                    # False: profiled as a CPU-only job (--no-gpu)
+    cpus_mean: Optional[float] = None   # cores the process tree kept busy
+    cpus_p90: Optional[float] = None
+    peak_mem_mb: Optional[int] = None   # private resident memory of the tree
+    threads: Optional[int] = None
+    cpu_wait: Optional[float] = None    # share of its ready time spent waiting for a CPU
+    rec_cpus: Optional[float] = None
+    rec_mem_mb: Optional[int] = None
     warnings: List[str] = field(default_factory=list)
 
 
@@ -649,26 +765,37 @@ def _parse_extrapolate(spec: Optional[str]) -> Optional[float]:
     return factor
 
 
+CONTENDED = 0.15  # a profile whose threads waited for a CPU this share of the time was measured on a busy computer
+
+
 def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float], interval: float,
                 extrapolate: Optional[str], wait_timeout: Optional[float],
-                log_file: Optional[str] = None) -> ProfileResult:
+                log_file: Optional[str] = None, no_gpu: bool = False,
+                cpus: Optional[float] = None) -> ProfileResult:
+    """Measure ``cmd``. It runs alone: the whole GPU (unless ``no_gpu``) and every core the
+    queue hands out, or ``cpus`` cores when given."""
     factor = _parse_extrapolate(extrapolate)
     q = Queue()
     holder = q.holder_for(os.getpid())
     if holder is not None:
         raise SystemExit("gpuq: cannot profile from inside job %d (the measurement would be polluted)" % holder["id"])
 
-    res = ProfileResult(cmd=shlex.join(cmd) if hasattr(shlex, "join") else " ".join(cmd), extrapolate=extrapolate)
+    res = ProfileResult(cmd=shlex.join(cmd) if hasattr(shlex, "join") else " ".join(cmd), extrapolate=extrapolate,
+                        gpu=not no_gpu)
     jname = "profile:" + (name or default_name(cmd))
+    reserve = cpus if cpus is not None else q.policy.cores(host.ncpu())
     jid = q.submit(
         name=jname, cmd=res.cmd, source="profile", vram_mb=None, util=100,
         time_s=(max_time + 45) if max_time else None, exclusive=True,
-        note="exclusive profiling run",
+        note="profiling run" if no_gpu else "exclusive profiling run",
         log_path=os.path.abspath(os.path.expanduser(log_file)) if log_file else None,
+        gpu=not no_gpu, cpus=reserve,
     )
     res.job_id = jid
-    log("profile job %d queued (runs EXCLUSIVE for a clean measurement%s)"
-        % (jid, ", max %s" % fmt_dur(max_time) if max_time else ""))
+    alone = "the whole GPU and " if not no_gpu else ""
+    alone += ("%s cores" % fmt_cpus(reserve)) if cpus is not None else "every core the queue hands out"
+    log("profile job %d queued (gets %s, for a clean measurement%s)"
+        % (jid, alone, ", max %s" % fmt_dur(max_time) if max_time else ""))
     state = _wait_for_slot(q, jid, wait_timeout)
     if state != "running":
         raise SystemExit("gpuq: profile job %d not started (%s)" % (jid, state))
@@ -694,7 +821,11 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
         signal.signal(s, forward)
 
     sampler = _Sampler(q.probe, lambda: {proc.pid}, interval=interval)
-    sampler.start()
+    if not no_gpu:
+        sampler.start()
+    cpu_sampler = _CpuSampler(lambda: {proc.pid})
+    if host.LINUX:
+        cpu_sampler.start()
     stop_ts: Optional[float] = None
     if IS_WIN:
         stopping = _Escalation([(0, child.interrupt), (15, child.interrupt), (30, child.kill)])
@@ -725,7 +856,10 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
         awake.release()
     if out is not None:
         out.close()
-    sampler.stop()
+    if not no_gpu:
+        sampler.stop()
+    if host.LINUX:
+        cpu_sampler.stop()
     for s in _stop_signals():
         signal.signal(s, signal.SIG_DFL)
 
@@ -740,6 +874,12 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
     res.util_max = float(max(sampler.util)) if sampler.util else None
     res.max_temp_c, res.max_power_w, res.power_limit_w = sampler.max_temp, sampler.max_power, sampler.power_limit
     res.throttle = sorted(sampler.throttle)
+    if cpu_sampler.cores:
+        res.cpus_mean = sum(cpu_sampler.cores) / len(cpu_sampler.cores)
+        res.cpus_p90 = _percentile(cpu_sampler.cores, 0.9)
+    res.peak_mem_mb = cpu_sampler.peak_mem_mb or None
+    res.threads = cpu_sampler.max_threads or None
+    res.cpu_wait = cpu_sampler.wait_share()
 
     tstats = []
     for path in glob.glob(os.path.join(outdir, "torch-*.json")):
@@ -768,14 +908,28 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
         if not peak:
             res.warnings.append("NVML per-process memory unavailable; VRAM derived from torch stats + 400M context")
         peak = max(peak, res.torch_reserved_mb + 400)
-    if peak:
+    if no_gpu:
+        pass
+    elif peak:
         res.rec_vram_mb = int(ceil_to(peak * 1.10 + 256, 128))
     else:
-        res.warnings.append("the process never allocated GPU memory (CPU-only, or failed before CUDA init)")
+        res.warnings.append("the process never allocated GPU memory: CPU-only (then run it with --no-gpu, as"
+                            " below), or it failed before CUDA init")
     if res.util_p90 is not None:
         res.rec_util = int(max(5, min(100, ceil_to(res.util_p90, 5))))
-    if len(sampler.util) < 5:
+    if not no_gpu and peak and len(sampler.util) < 5:
         res.warnings.append("only %d utilization samples; profile a longer run for a reliable figure" % len(sampler.util))
+    if res.cpus_p90 is not None:
+        res.rec_cpus = float(max(0.5, ceil_to(res.cpus_p90, 0.5)))
+    if res.peak_mem_mb:
+        res.rec_mem_mb = int(ceil_to(res.peak_mem_mb * 1.15 + 256, 128))
+    if host.LINUX and len(cpu_sampler.cores) < 3:
+        res.warnings.append("only %d CPU samples (one a second); profile a longer run for a reliable core count"
+                            % len(cpu_sampler.cores))
+    if res.cpu_wait is not None and res.cpu_wait >= CONTENDED:
+        res.warnings.append(
+            "the computer was busy: its threads waited for a CPU %.0f%% of the time they could run, so the time"
+            " is likely high and the cores low (see `gpuq status` for what else is running)" % (100 * res.cpu_wait))
 
     if res.truncated or res.interrupted:
         res.warnings.append(
@@ -801,12 +955,15 @@ def profile_job(cmd: List[str], *, name: Optional[str], max_time: Optional[float
         cur = c.execute(
             """INSERT INTO profiles (job_id, cmd, cwd, ts, exit_code, truncated, duration_s, startup_s,
                    peak_vram_mb, torch_reserved_mb, torch_alloc_mb, util_mean, util_p90, util_max,
-                   max_temp_c, max_power_w, throttle, extrapolate, rec_vram_mb, rec_util, rec_time_s)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   max_temp_c, max_power_w, throttle, extrapolate, rec_vram_mb, rec_util, rec_time_s,
+                   gpu, cpus_mean, cpus_p90, peak_mem_mb, threads, cpu_wait, rec_cpus, rec_mem_mb)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (jid, res.cmd, os.getcwd(), time.time(), res.exit_code, int(res.truncated or res.interrupted),
              res.duration_s, res.startup_s, res.peak_vram_mb, res.torch_reserved_mb, res.torch_alloc_mb,
              res.util_mean, res.util_p90, res.util_max, res.max_temp_c, res.max_power_w,
-             ",".join(res.throttle), extrapolate, res.rec_vram_mb, res.rec_util, res.rec_time_s),
+             ",".join(res.throttle), extrapolate, res.rec_vram_mb, res.rec_util, res.rec_time_s,
+             int(res.gpu), res.cpus_mean, res.cpus_p90, res.peak_mem_mb, res.threads, res.cpu_wait,
+             res.rec_cpus, res.rec_mem_mb),
         )
         res.profile_id = int(cur.lastrowid)
     q.finish(jid, exit_code=res.exit_code if not res.truncated else 0,
@@ -826,15 +983,25 @@ def format_profile(res: ProfileResult) -> str:
     if res.startup_s is not None:
         phase = "  (startup %s, GPU phase %s)" % (fmt_dur(res.startup_s), fmt_dur(res.gpu_phase_s))
     L.append("  duration        %s%s   %s" % (fmt_dur(res.duration_s), phase, status))
-    L.append("  peak VRAM       %s  (NVML, whole process tree incl. CUDA context)" % fmt_mb(res.peak_vram_mb or None))
-    if res.torch_reserved_mb is not None:
-        L.append("                  torch max reserved %s / allocated %s"
-                 % (fmt_mb(res.torch_reserved_mb), fmt_mb(res.torch_alloc_mb)))
-    if res.util_mean is not None:
-        L.append("  GPU saturation  mean %.0f%%, p90 %.0f%%, max %.0f%%  (device GPU-Util while active)"
-                 % (res.util_mean, res.util_p90, res.util_max))
-    else:
-        L.append("  GPU saturation  -")
+    if res.gpu:
+        L.append("  peak VRAM       %s  (NVML, whole process tree incl. CUDA context)" % fmt_mb(res.peak_vram_mb or None))
+        if res.torch_reserved_mb is not None:
+            L.append("                  torch max reserved %s / allocated %s"
+                     % (fmt_mb(res.torch_reserved_mb), fmt_mb(res.torch_alloc_mb)))
+        if res.util_mean is not None:
+            L.append("  GPU saturation  mean %.0f%%, p90 %.0f%%, max %.0f%%  (device GPU-Util while active)"
+                     % (res.util_mean, res.util_p90, res.util_max))
+        else:
+            L.append("  GPU saturation  -")
+    if res.cpus_mean is not None:
+        line = "  CPU             mean %s cores, p90 %s" % (fmt_cpus(res.cpus_mean), fmt_cpus(res.cpus_p90))
+        if res.threads:
+            line += ", %d threads at most" % res.threads
+        if res.cpu_wait is not None:
+            line += "; waited for a CPU %.0f%% of its ready time" % (100 * res.cpu_wait)
+        L.append(line)
+    if res.peak_mem_mb:
+        L.append("  peak RAM        %s  (private memory of the whole process tree)" % fmt_mb(res.peak_mem_mb))
     therm = []
     if res.max_temp_c is not None:
         therm.append("max %s" % fmt_temp(res.max_temp_c, space=""))
@@ -847,8 +1014,17 @@ def format_profile(res: ProfileResult) -> str:
         L.append("  time estimate   %s  [%s]" % (fmt_dur(res.est_total_s), how))
     for w in res.warnings:
         L.append("  ! %s" % w)
+    host_flags = ""
+    if res.rec_cpus is not None:
+        host_flags += " --cpus %s" % fmt_cpus(res.rec_cpus)
+    if res.rec_mem_mb:
+        host_flags += " --mem %s" % flag_size(res.rec_mem_mb)
+    flags = None
     if res.rec_vram_mb and res.rec_util is not None:
-        flags = "--vram %s --util %d" % (flag_size(res.rec_vram_mb), res.rec_util)
+        flags = "--vram %s --util %d%s" % (flag_size(res.rec_vram_mb), res.rec_util, host_flags)
+    elif res.rec_cpus is not None and (not res.gpu or (res.exit_code == 0 and not res.peak_vram_mb)):
+        flags = "--no-gpu" + host_flags
+    if flags:
         flags += (" --time %s" % flag_dur(res.rec_time_s)) if res.rec_time_s else " --time <EXTRAPOLATE>"
         L.append("")
         L.append("recommended:  gpuq run %s -- <full command>" % flags)
