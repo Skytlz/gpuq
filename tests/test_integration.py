@@ -1021,6 +1021,23 @@ class CpuJobs(Base):
         rc, out, err = self.wait_all([self.run_cpu("--cpus", "2", cmd=show)])[0]
         self.assertEqual(out.split(), ["7", "2", "2"], err)
 
+    @unittest.skipIf(WINDOWS, "processes are read from /proc")
+    def test_programs_a_claude_session_sent_to_the_background_are_marked(self):
+        from gpuq import host
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        code = [sys.executable, "-c", "import time; time.sleep(30)"]
+        plain = subprocess.Popen(code, env=env, start_new_session=True)
+        claude = subprocess.Popen(code, env=dict(env, CLAUDECODE="1"), start_new_session=True)
+        try:
+            detached = {}  # no parent process leads to a `claude` process
+            self.assertFalse(host._in_claude(plain.pid, detached))
+            self.assertTrue(host._in_claude(claude.pid, detached))
+            self.assertFalse(host._in_claude(2 ** 22 + 1, detached))  # (no such process)
+        finally:
+            for p in (plain, claude):
+                p.kill()
+                p.wait()
+
     @unittest.skipIf(WINDOWS, "processes are measured from /proc")
     def test_a_jobs_processes_are_measured(self):
         # Two children burn 0.8 CPU-seconds each, then the script holds 200 MB for 3 s.
