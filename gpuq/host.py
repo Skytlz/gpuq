@@ -309,7 +309,22 @@ def _program(pid: int) -> str:
         return os.path.basename(argv[0]) if argv else "?"
 
 
+def _claude_env(pid: int) -> bool:
+    """Was ``pid`` started with Claude Code's environment (CLAUDECODE=1)? Programs keep it
+    when a session sends them to the background, detached from it (nohup, setsid, a
+    daemon's double fork), where the parent processes no longer lead to Claude."""
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            return b"\0CLAUDECODE=1\0" in b"\0" + f.read() + b"\0"
+    except OSError:  # (gone, or another user's)
+        return False
+
+
 def _in_claude(pid: int, table: Dict[int, Tuple[int, int]]) -> bool:
+    """Did a Claude Code session start ``pid``: does it have Claude's environment, or a
+    `claude` process among its parents?"""
+    if _claude_env(pid):
+        return True
     cur, seen = table.get(pid, (0, 0))[0], 0
     while cur > 1 and seen < 64:
         try:
