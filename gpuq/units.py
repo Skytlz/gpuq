@@ -1,4 +1,4 @@
-"""Parsing and formatting of sizes (MiB), durations (s), utilization (%) and temperatures."""
+"""Parsing and formatting of sizes (MiB), durations (s), utilization (%), cores and temperatures."""
 
 from __future__ import annotations
 
@@ -48,6 +48,27 @@ def parse_util(value: Union[str, Number]) -> int:
     if "." in txt and 0 < v <= 1:
         v *= 100
     return int(max(0, min(100, math.ceil(v))))
+
+
+def parse_cpus(value: Union[str, Number]) -> float:
+    """Cores a job keeps busy: '4' -> 4.0, '1.5' -> 1.5 (logical CPUs; more than 0)."""
+    try:
+        v = float(str(value).strip())
+    except ValueError:
+        raise ValueError("bad core count %r (use e.g. 4 or 1.5)" % (value,))
+    if not v > 0 or v != v or v == float("inf"):
+        raise ValueError("bad core count %r (more than 0, e.g. 4 or 1.5)" % (value,))
+    return round(v, 2)
+
+
+def fmt_cpus(n: Optional[Number]) -> str:
+    """Cores: 4 -> '4', 1.5 -> '1.5', 0.25 -> '0.25', 12.345 -> '12.3'."""
+    if n is None:
+        return "-"
+    n = float(n)
+    if n >= 10:
+        return ("%.1f" % n).rstrip("0").rstrip(".")
+    return ("%.2f" % n).rstrip("0").rstrip(".") or "0"
 
 
 def fmt_mb(mb: Optional[Number]) -> str:

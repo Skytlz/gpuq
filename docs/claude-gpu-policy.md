@@ -31,7 +31,7 @@ and wait longer.
    `--extrapolate RUN/TOTAL` means "units profiled / units in the real run" and scales
    the measured time. `--max-time` caps the profile (default 5m). It runs exclusively,
    reports peak VRAM, GPU saturation (mean/p90) and duration, and prints the exact
-   `gpuq run` flags.
+   `gpuq run` flags (they include the job's cores and RAM: `--cpus`, `--mem`).
 3. Tell the user the three numbers before launching anything long (> ~10 min) or large
    (> ~half the VRAM).
 4. Submit the real run with the measured numbers:
@@ -59,3 +59,43 @@ and wait longer.
   new numbers next time.
 - Not gated, no measurement needed: CPU-only PyTorch, and calls like
   `torch.cuda.is_available()` / `device_count()` that don't allocate on the GPU.
+
+## Heavy CPU jobs go through the queue too
+
+The cores and RAM are shared the same way. A program that keeps many cores busy for
+minutes slows every other session's work, and GPU jobs too, since each needs a free core
+to feed the GPU. Running out of RAM gets a program killed. Nothing catches CPU work on
+its own: queue it yourself.
+
+**Queue it** when a run is expected to:
+- keep 2 or more cores busy for more than ~2 minutes (parallel test suites, `make -j`
+  builds, simulations, sweeps, data processing, multi-process rollouts), or
+- keep 1 core busy for more than ~15 minutes, or
+- use more than ~4 GB of RAM.
+
+Quick commands (git, linters, a single test, short scripts) stay outside the queue.
+
+### How
+
+1. Measure a short version, without taking the GPU:
+   ```
+   gpuq profile --no-gpu --extrapolate 50/1000 -- python sweep.py --n 50
+   ```
+   It reports cores (mean/p90), peak RAM and time, and prints the `gpuq run` flags. It
+   also says when the computer was too busy for a clean measurement.
+2. Submit the real run with the measured numbers, in the background:
+   ```
+   gpuq run --no-gpu --name sweep --cpus 6 --mem 3G --time 40m -- python sweep.py
+   gpuq run --no-gpu --name build --cpus 8 --time 10m -- make -j8
+   gpuq run --from-profile <id> -- python sweep.py
+   ```
+   `--cpus N` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and the like, and `GPUQ_CPUS`, to N:
+   size the job's own worker pools to N as well (`-j8`, `pytest -n 8`, or read `GPUQ_CPUS`),
+   so it keeps to the cores it asked for.
+3. `gpuq status` shows the cores and RAM in use (queued jobs and everything else), and
+   the busiest programs outside the queue. A job waits while the cores are full, also when
+   programs outside the queue fill them.
+
+- If gpuq warns that a job kept more cores busy or used more RAM than it asked for,
+  re-profile and use the new numbers next time.
+- Never `gpuq cancel` or kill CPU jobs you did not start either.

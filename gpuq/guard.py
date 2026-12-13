@@ -371,10 +371,13 @@ def _acquire_locked(reason: str) -> None:
 
     q = client.Queue()
     holder = q.holder_for(os.getpid())
-    if holder is not None:
+    if holder is not None and holder["gpu"]:
         _STATE.update(acquired=True, job=holder["id"], owned=False)
         _safe(_flush_pending, holder["id"])
         return
+    if holder is not None:
+        client.log("%s inside CPU-only job %d (`--no-gpu`): queued for the GPU on its own" % (reason, holder["id"]))
+    nested_cpus = 0.0 if holder is not None else None  # on the holder's cores, counted there
 
     est = _env_estimates()
     argv = [os.path.basename(sys.executable)] + list(sys.argv)
@@ -390,6 +393,7 @@ def _acquire_locked(reason: str) -> None:
         exclusive=est["exclusive"],
         priority=est["priority"],
         note="auto-queued at %s" % reason,
+        cpus=nested_cpus,
     )
     if est["exclusive"]:
         client.log(

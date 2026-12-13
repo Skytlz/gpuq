@@ -136,7 +136,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.last_status = st
         self.total_mb = st["gpu"]["total_mb"] or 0
         self.profiles = snap.profiles
-        self.monitor.update(st, snap.telemetry, snap.history, (snap.energy_hours, snap.energy_days))
+        self.monitor.update(st, snap.telemetry, snap.history, (snap.energy_hours, snap.energy_days),
+                            snap.host_telemetry)
         self.queue.update(st)
         self._update_pause_button(st)
         self.log.update(snap.history)

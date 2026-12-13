@@ -17,7 +17,7 @@ from typing import List, Optional, Tuple
 from . import __version__, config
 from .client import ENERGY_MAX_W, Queue, QueueError
 from .energy import fmt_cost, fmt_energy, fmt_energy_cost
-from .units import fmt_dur, fmt_mb, fmt_temp, parse_duration_s, parse_size_mb, parse_util
+from .units import fmt_cpus, fmt_dur, fmt_mb, fmt_temp, parse_cpus, parse_duration_s, parse_size_mb, parse_util
 
 # realpath: with pyhook on PYTHONPATH this module is imported via the pyhook/gpuq symlink.
 # Frozen (the Windows build): gpuq.exe, gpuq-gui.exe, the plain-source package (for the
@@ -54,7 +54,8 @@ def cmd_run(a, cmd: List[str]) -> int:
     q = Queue()
     est = resolve_estimate(
         q, _opt(parse_size_mb, a.vram), _opt(parse_util, a.util), _opt(parse_duration_s, a.time),
-        a.exclusive, a.from_profile,
+        a.exclusive, a.from_profile, cpus=_opt(parse_cpus, a.cpus), mem_mb=_opt(parse_size_mb, a.mem),
+        no_gpu=a.no_gpu,
     )
     q.db.close()
     return run_job(cmd, name=a.name, est=est, priority=a.priority, hard_limit=a.hard_limit,
@@ -70,7 +71,7 @@ def cmd_profile(a, cmd: List[str]) -> int:
     max_time = _opt(parse_duration_s, a.max_time)
     res = profile_job(cmd, name=a.name, max_time=max_time or None, interval=a.interval,
                       extrapolate=a.extrapolate, wait_timeout=_opt(parse_duration_s, a.wait_timeout),
-                      log_file=a.log)
+                      log_file=a.log, no_gpu=a.no_gpu, cpus=_opt(parse_cpus, a.cpus))
     if a.json:
         print(json.dumps(res.__dict__, indent=2))
     else:
@@ -101,10 +102,28 @@ def _render_status(st: dict) -> str:
     L.append(line)
     if g.get("probe_error"):
         L.append("  probe: %s (source=%s)" % (g["probe_error"], g["source"]))
+    h = st.get("host")
+    if h:
+        busy = h["busy_cpus"]
+        line = "CPU %d threads  %s %s busy" % (h["ncpu"], _bar((busy or 0) / max(1, h["ncpu"])),
+                                              "-" if busy is None else fmt_cpus(busy))
+        line += "  (queued %s, outside %s)  free for jobs %s of %s" % (
+            fmt_cpus(h["queued_cpus"]), fmt_cpus(h["outside_cpus"]), fmt_cpus(max(0.0, h["free_cpus"])),
+            fmt_cpus(h["cpu_cap"]))
+        if h.get("psi_some") is not None:
+            line += "  waiting for a CPU %.0f%%" % h["psi_some"]
+        L.append(line)
+        L.append("RAM %s  %s %s/%s  (queued %s, outside %s)  free for jobs %s" % (
+            fmt_mb(h["mem_total_mb"]).rjust(5), _bar(h["mem_used_mb"] / max(1, h["mem_total_mb"])),
+            fmt_mb(h["mem_used_mb"]), fmt_mb(h["mem_total_mb"]), fmt_mb(h["queued_mem_mb"]),
+            fmt_mb(h["outside_mem_mb"]), fmt_mb(max(0, h["free_mem_mb"]))))
     L.append("policy: headroom %s, util cap %d%%, max %d jobs, no new co-runners >= %s, backfill %s"
              % (fmt_mb(pol["headroom_mb"]), pol["util_cap"], pol["max_running"],
                 "-" if pol["max_temp_c"] is None else fmt_temp(pol["max_temp_c"], space=""),
                 "on" if pol["backfill"] else "off"))
+    if h:
+        L.append("        cores %s (cpu_cap%s), RAM headroom %s" % (
+            fmt_cpus(h["cpu_cap"]), "" if pol.get("cpu_cap") else ": all but 2", fmt_mb(pol["mem_headroom_mb"])))
     en = st.get("energy") or {}
     if en.get("since"):
         def part(label: str, key: str) -> str:
@@ -127,19 +146,25 @@ def _render_status(st: dict) -> str:
     L.append("")
     L.append("RUNNING (%d)" % len(st["running"]))
     if st["running"]:
-        L.append("  %-5s %-22s %-15s %-5s %-17s %-8s %s" % ("ID", "NAME", "VRAM est/now", "UTIL", "ELAPSED/EST", "PID", "SRC"))
+        L.append("  %-5s %-22s %-13s %-5s %-10s %-11s %-17s %-8s %s" % (
+            "ID", "NAME", "VRAM est/now", "UTIL", "CPU est/now", "RAM est/now", "ELAPSED/EST", "PID", "SRC"))
         for r in st["running"]:
             vram = "EXCL" if r["exclusive"] else fmt_mb(r["vram_mb"])
             el = now - (r["start_ts"] or now)
             over = " OVER" if r["time_s"] and el > r["time_s"] else ""
-            L.append("  %-5d %-22.22s %-15s %-5s %-17s %-8s %s" % (
-                r["id"], r["name"] or "", "%s/%s" % (vram, fmt_mb(r["cur_vram_mb"])),
-                "%d%%" % r["util"], "%s/%s%s" % (fmt_dur(el), fmt_dur(r["time_s"]), over),
+            L.append("  %-5d %-22.22s %-13s %-5s %-10s %-11s %-17s %-8s %s" % (
+                r["id"], r["name"] or "",
+                "%s/%s" % (vram, fmt_mb(r["cur_vram_mb"])) if r["gpu"] else "CPU only",
+                "%d%%" % r["util"] if r["gpu"] else "-",
+                "%s/%s" % (fmt_cpus(1 if r["cpus"] is None else r["cpus"]), fmt_cpus(r["cur_cpus"])),
+                "%s/%s" % (fmt_mb(r["mem_mb"]), fmt_mb(r["cur_mem_mb"])),
+                "%s/%s%s" % (fmt_dur(el), fmt_dur(r["time_s"]), over),
                 r["child_pid"] or r["pid"], r["source"] + ("*" if r["claude"] else "")))
     L.append("")
     L.append("WAITING (%d)" % len(st["waiting"]))
     if st["waiting"]:
-        L.append("  %-3s %-5s %-22s %-7s %-5s %-8s %-4s %-9s %-10s %s" % ("#", "ID", "NAME", "VRAM", "UTIL", "EST", "PRI", "WAITED", "EST.START", "SRC"))
+        L.append("  %-3s %-5s %-22s %-7s %-5s %-5s %-6s %-8s %-4s %-9s %-10s %s" % (
+            "#", "ID", "NAME", "VRAM", "UTIL", "CPU", "RAM", "EST", "PRI", "WAITED", "EST.START", "SRC"))
         for w in st["waiting"]:
             es = w.get("est_start")
             eta = "unknown" if es is None else ("now" if es - now < 5 else "~" + fmt_dur(es - now))
@@ -147,19 +172,33 @@ def _render_status(st: dict) -> str:
                 eta = "parked"
             elif qs.get("paused"):
                 eta = "paused"
-            L.append("  %-3d %-5d %-22.22s %-7s %-5s %-8s %-4d %-9s %-10s %s" % (
-                w["position"], w["id"], w["name"] or "", "EXCL" if w["exclusive"] else fmt_mb(w["vram_mb"]),
-                "%d%%" % w["util"], fmt_dur(w["time_s"]), w["priority"], fmt_dur(now - w["submit_ts"]),
+            L.append("  %-3d %-5d %-22.22s %-7s %-5s %-5s %-6s %-8s %-4d %-9s %-10s %s" % (
+                w["position"], w["id"], w["name"] or "",
+                ("EXCL" if w["exclusive"] else fmt_mb(w["vram_mb"])) if w["gpu"] else "-",
+                "%d%%" % w["util"] if w["gpu"] else "-", fmt_cpus(1 if w["cpus"] is None else w["cpus"]),
+                fmt_mb(w["mem_mb"]), fmt_dur(w["time_s"]), w["priority"], fmt_dur(now - w["submit_ts"]),
                 eta, w["source"] + ("*" if w["claude"] else "")))
+    busy = st.get("busiest")
+    if busy:
+        L.append("")
+        L.append("BUSIEST OUTSIDE THE QUEUE (cores now)")
+        home = os.path.expanduser("~")
+        for g in busy:
+            cwd = g["cwd"]
+            if cwd == home or cwd.startswith(home + os.sep):
+                cwd = "~" + cwd[len(home):]
+            L.append("  %5s  %-26.26s %-6s %s%s" % (
+                fmt_cpus(g["cpus"]), ("%d× " % g["count"] if g["count"] > 1 else "") + g["program"],
+                fmt_mb(g["mem_mb"]), cwd, "  *" if g["claude"] else ""))
     L.append("")
-    L.append("(* = submitted from a Claude Code session)")
+    L.append("(* = from a Claude Code session)")
     return "\n".join(L)
 
 
 def cmd_status(a, _cmd) -> int:
     q = Queue()
     while True:
-        st = q.status()
+        st = q.status(busiest=True)
         if a.json:
             print(json.dumps(st, indent=2, default=str))
         else:
@@ -180,14 +219,18 @@ def cmd_history(a, _cmd) -> int:
         print(json.dumps([dict(r) for r in rows], indent=2))
         return 0
     cfg = q.cfg
-    print("%-5s %-9s %-22s %-14s %-17s %-8s %-6s %-17s %s" % (
-        "ID", "STATE", "NAME", "VRAM est/peak", "TIME real/est", "WAITED", "EXIT", "ENERGY", "SRC"))
+    print("%-5s %-9s %-22s %-14s %-11s %-12s %-17s %-8s %-6s %-17s %s" % (
+        "ID", "STATE", "NAME", "VRAM est/peak", "CPU est/avg", "RAM est/peak", "TIME real/est", "WAITED", "EXIT",
+        "ENERGY", "SRC"))
     for r in rows:
         real = (r["end_ts"] - r["start_ts"]) if r["end_ts"] and r["start_ts"] else None
         waited = ((r["start_ts"] or r["end_ts"] or r["submit_ts"]) - r["submit_ts"])
         vram = "EXCL" if r["exclusive"] else fmt_mb(r["vram_mb"])
-        print("%-5d %-9s %-22.22s %-14s %-17s %-8s %-6s %-17s %s" % (
-            r["id"], r["state"], r["name"] or "", "%s/%s" % (vram, fmt_mb(r["peak_vram_mb"] or r["torch_peak_mb"] or None)),
+        cores = r["cpu_s"] / real if r["cpu_s"] is not None and real else None
+        print("%-5d %-9s %-22.22s %-14s %-11s %-12s %-17s %-8s %-6s %-17s %s" % (
+            r["id"], r["state"], r["name"] or "",
+            "%s/%s" % (vram, fmt_mb(r["peak_vram_mb"] or r["torch_peak_mb"] or None)) if r["gpu"] else "CPU only",
+            "%s/%s" % (fmt_cpus(r["cpus"]), fmt_cpus(cores)), "%s/%s" % (fmt_mb(r["mem_mb"]), fmt_mb(r["peak_mem_mb"])),
             "%s/%s" % (fmt_dur(real), fmt_dur(r["time_s"])), fmt_dur(waited),
             "-" if r["exit_code"] is None else r["exit_code"],
             "-" if r["energy_j"] is None else fmt_energy_cost(r["energy_j"], cfg, " "),
@@ -522,13 +565,22 @@ def cmd_profiles(a, _cmd) -> int:
     if a.json:
         print(json.dumps([dict(r) for r in rows], indent=2))
         return 0
-    print("%-4s %-8s %-8s %-15s %-9s %-26s %s" % ("ID", "VRAM", "UTIL", "util mean/p90", "DURATION", "RECOMMENDED", "CMD"))
+    print("%-4s %-8s %-8s %-15s %-12s %-8s %-9s %-44s %s" % (
+        "ID", "VRAM", "UTIL", "util mean/p90", "CPU mean/p90", "RAM", "DURATION", "RECOMMENDED", "CMD"))
     for r in rows:
-        rec = "--vram %s --util %s --time %s" % (fmt_mb(r["rec_vram_mb"]), r["rec_util"], fmt_dur(r["rec_time_s"]))
+        if r["rec_vram_mb"] is None and r["rec_cpus"] is not None:
+            rec = "--no-gpu"
+        else:
+            rec = "--vram %s --util %s" % (fmt_mb(r["rec_vram_mb"]), r["rec_util"])
+        if r["rec_cpus"] is not None:
+            rec += " --cpus %s --mem %s" % (fmt_cpus(r["rec_cpus"]), fmt_mb(r["rec_mem_mb"]))
+        rec += " --time %s" % fmt_dur(r["rec_time_s"])
         mean = "-" if r["util_mean"] is None else "%.0f/%.0f%%" % (r["util_mean"], r["util_p90"])
-        print("%-4d %-8s %-8s %-15s %-9s %-26s %s" % (
+        cpu = "-" if r["cpus_mean"] is None else "%s/%s" % (fmt_cpus(r["cpus_mean"]), fmt_cpus(r["cpus_p90"]))
+        print("%-4d %-8s %-8s %-15s %-12s %-8s %-9s %-44s %s" % (
             r["id"], fmt_mb(r["peak_vram_mb"] or None), "%s%%" % r["rec_util"] if r["rec_util"] is not None else "-",
-            mean, fmt_dur(r["duration_s"]) + ("*" if r["truncated"] else ""), rec, r["cmd"]))
+            mean, cpu, fmt_mb(r["peak_mem_mb"]), fmt_dur(r["duration_s"]) + ("*" if r["truncated"] else ""), rec,
+            r["cmd"]))
     return 0
 
 
@@ -1046,12 +1098,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", metavar="COMMAND")
     sub.required = True
 
-    r = sub.add_parser("run", help="queue a command and run it when the GPU has room",
+    r = sub.add_parser("run", help="queue a command and run it when the GPU (and the CPU) has room",
                        description="Queue CMD with resource estimates; block until admitted; run it.")
     r.add_argument("--vram", help="peak VRAM estimate, e.g. 3.5G / 800M (from `gpuq profile`)")
     r.add_argument("--util", help="GPU saturation estimate in %% (GPU-Util), e.g. 60")
     r.add_argument("--time", help="expected runtime, e.g. 90s, 25m, 2h")
     r.add_argument("--exclusive", action="store_true", help="need the whole GPU (default when --vram is missing)")
+    r.add_argument("--cpus", help="cores it keeps busy, e.g. 8 or 1.5 (from `gpuq profile`; default 1). Thread "
+                                  "pools (OMP_NUM_THREADS, ...) and GPUQ_CPUS are set to it")
+    r.add_argument("--mem", help="peak RAM, e.g. 6G (from `gpuq profile`)")
+    r.add_argument("--no-gpu", action="store_true",
+                   help="a CPU job that doesn't use the GPU: it waits for cores and RAM only")
     r.add_argument("--from-profile", type=int, metavar="ID", help="use the recommendations of a stored profile")
     r.add_argument("--name", help="short job name shown in `gpuq status`")
     r.add_argument("--priority", type=int, default=0, help="higher runs first (default 0)")
@@ -1066,10 +1123,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "without it). Can be given more than once")
     r.set_defaults(fn=cmd_run, takes_cmd=True)
 
-    pr = sub.add_parser("profile", help="measure peak VRAM, GPU saturation and runtime of a command",
-                        description="Run CMD exclusively and measure its peak VRAM, GPU utilization and duration; "
+    pr = sub.add_parser("profile", help="measure peak VRAM, GPU saturation, cores, RAM and runtime of a command",
+                        description="Run CMD alone and measure its peak VRAM, GPU utilization, cores, RAM and duration; "
                                     "prints recommended `gpuq run` flags. Profile a SHORT version of the workload.")
     pr.add_argument("--max-time", default="5m", help="stop the run after this long (default 5m; 0 = no limit)")
+    pr.add_argument("--no-gpu", action="store_true",
+                    help="a CPU job: measure its cores and RAM without taking the GPU")
+    pr.add_argument("--cpus", help="cores to keep for it while it runs (default: every core the queue hands out)")
     pr.add_argument("--extrapolate", metavar="RUN/TOTAL",
                     help="the profiled run did RUN units (steps/epochs) of a TOTAL-unit real run; scales the GPU phase")
     pr.add_argument("--interval", type=float, default=0.2, help="sampling interval in seconds (default 0.2)")

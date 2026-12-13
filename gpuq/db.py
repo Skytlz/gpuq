@@ -46,7 +46,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_ts     REAL,             -- cancel requested for a running job (Windows: its gpuq run stops it)
     queue_pos     REAL,             -- order among waiting jobs, lower first (`gpuq move`)
     parked_ts     REAL,             -- a waiting job whose gpuq process ended: restarts with the queue
-    energy_j      REAL              -- GPU energy while it ran (shared with jobs running beside it), joules
+    energy_j      REAL,             -- GPU energy while it ran (shared with jobs running beside it), joules
+    gpu           INTEGER NOT NULL DEFAULT 1,  -- 0: a CPU-only job (no VRAM, no saturation, no GPU slot)
+    cpus          REAL,             -- declared cores it keeps busy (NULL: one)
+    mem_mb        INTEGER,          -- declared peak RAM (NULL: unknown)
+    cur_cpus      REAL,             -- measured cores of its process tree (averaged over ~10 s)
+    cpu_s         REAL,             -- CPU-seconds its process tree used while it ran
+    cpu_raw_s     REAL,             -- the tree's CPU counters at the last measurement (to take differences)
+    cpu_raw_ts    REAL,
+    cur_mem_mb    INTEGER,          -- private resident memory of its process tree
+    peak_mem_mb   INTEGER
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 
@@ -83,7 +92,9 @@ CREATE TABLE IF NOT EXISTS job_samples (
     ts       REAL NOT NULL,
     vram_mb  INTEGER,               -- VRAM of the job's process tree
     sm_util  INTEGER,               -- SM % of the job's processes (NVML per-process; NULL if unsupported)
-    gpu_util INTEGER                -- device-wide GPU-Util % at that moment
+    gpu_util INTEGER,               -- device-wide GPU-Util % at that moment
+    cpus     REAL,                  -- cores the job's processes kept busy
+    mem_mb   INTEGER                -- their private resident memory
 );
 CREATE INDEX IF NOT EXISTS job_samples_job ON job_samples(job_id, ts);
 
@@ -98,6 +109,18 @@ CREATE TABLE IF NOT EXISTS gpu_samples (
     power_w   REAL
 );
 CREATE INDEX IF NOT EXISTS gpu_samples_ts ON gpu_samples(ts);
+
+-- The computer's CPU and RAM over time, like gpu_samples: one row every few seconds. 25 h.
+CREATE TABLE IF NOT EXISTS host_samples (
+    ts            REAL NOT NULL,
+    ncpu          INTEGER,
+    busy_cpus     REAL,               -- cores busy, all programs
+    queued_cpus   REAL,               -- of which gpuq's running jobs
+    mem_total_mb  INTEGER,
+    mem_used_mb   INTEGER,            -- RAM in use (total - available), all programs
+    queued_mem_mb INTEGER             -- of which gpuq's running jobs
+);
+CREATE INDEX IF NOT EXISTS host_samples_ts ON host_samples(ts);
 
 -- GPU energy per local hour (its start, epoch seconds), kept 32 days, for the app's chart.
 CREATE TABLE IF NOT EXISTS energy_hours (
@@ -135,7 +158,15 @@ CREATE TABLE IF NOT EXISTS profiles (
     extrapolate     TEXT,
     rec_vram_mb     INTEGER,
     rec_util        INTEGER,
-    rec_time_s      REAL
+    rec_time_s      REAL,
+    gpu             INTEGER NOT NULL DEFAULT 1,  -- 0: profiled as a CPU-only job (--no-gpu)
+    cpus_mean       REAL,           -- cores the process tree kept busy
+    cpus_p90        REAL,
+    peak_mem_mb     INTEGER,        -- private resident memory of the process tree
+    threads         INTEGER,        -- most threads at once
+    cpu_wait        REAL,           -- share of its ready time spent waiting for a CPU (contention)
+    rec_cpus        REAL,
+    rec_mem_mb      INTEGER
 );
 """
 
@@ -143,10 +174,20 @@ CREATE TABLE IF NOT EXISTS profiles (
 # port branch) and 5 (jobs.queue_pos) were used on separate branches; 6 has both, so a
 # database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
 # 8: gpu_samples. 9: energy_days, jobs.energy_j. 10: energy_hours. 11: triggers holding a
-# paused queue and parked jobs against older gpuq processes.
-SCHEMA_VERSION = 11
+# paused queue and parked jobs against older gpuq processes. 12: cores and RAM (jobs,
+# job_samples, profiles, host_samples).
+SCHEMA_VERSION = 12
 ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"),
-                 ("energy_j", "REAL"))
+                 ("energy_j", "REAL"), ("gpu", "INTEGER NOT NULL DEFAULT 1"), ("cpus", "REAL"),
+                 ("mem_mb", "INTEGER"), ("cur_cpus", "REAL"), ("cpu_s", "REAL"), ("cpu_raw_s", "REAL"),
+                 ("cpu_raw_ts", "REAL"), ("cur_mem_mb", "INTEGER"), ("peak_mem_mb", "INTEGER"))
+# The same for the other tables.
+ADDED_ELSEWHERE = {
+    "job_samples": (("cpus", "REAL"), ("mem_mb", "INTEGER")),
+    "profiles": (("gpu", "INTEGER NOT NULL DEFAULT 1"), ("cpus_mean", "REAL"), ("cpus_p90", "REAL"),
+                 ("peak_mem_mb", "INTEGER"), ("threads", "INTEGER"), ("cpu_wait", "REAL"),
+                 ("rec_cpus", "REAL"), ("rec_mem_mb", "INTEGER")),
+}
 
 
 def _lock(f) -> None:
@@ -211,6 +252,11 @@ class DB:
                 for name, decl in ADDED_COLUMNS:
                     if name not in cols:
                         self.conn.execute("ALTER TABLE jobs ADD COLUMN %s %s" % (name, decl))
+                for table, added in ADDED_ELSEWHERE.items():
+                    have = {r[1] for r in self.conn.execute("PRAGMA table_info(%s)" % table)}
+                    for name, decl in added:
+                        if name not in have:
+                            self.conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, decl))
                 self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 try:
                     os.chmod(self.path, 0o600)

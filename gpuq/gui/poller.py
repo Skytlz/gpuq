@@ -32,6 +32,9 @@ class Snapshot:
     # GPU energy for the app's chart: (hour, gpu_j, jobs_j) of the last 25 h, (day, gpu_j, jobs_j) of 31 days
     energy_hours: List[tuple] = field(default_factory=list)
     energy_days: List[tuple] = field(default_factory=list)
+    # The computer's samples of the last 25 h, oldest first:
+    # (ts, ncpu, busy_cpus, queued_cpus, mem_total_mb, mem_used_mb, queued_mem_mb)
+    host_telemetry: List[tuple] = field(default_factory=list)
 
 
 class Poller(threading.Thread):
@@ -43,17 +46,19 @@ class Poller(threading.Thread):
         self._halt = threading.Event()
         self._actions: "_queue.Queue" = _queue.Queue()
         self._telemetry: List[tuple] = []  # read incrementally: only rows newer than the last
+        self._host_telemetry: List[tuple] = []
 
-    def _read_telemetry(self, q: Queue) -> List[tuple]:
+    def _read_telemetry(self, q: Queue, rows: Optional[List[tuple]] = None, read=None) -> List[tuple]:
+        rows = self._telemetry if rows is None else rows
         now = time.time()
-        last = self._telemetry[-1][0] if self._telemetry else now - GPU_SAMPLE_KEEP_S
-        self._telemetry.extend(q.gpu_history(last))
+        last = rows[-1][0] if rows else now - GPU_SAMPLE_KEEP_S
+        rows.extend((read or q.gpu_history)(last))
         cut = 0
-        while cut < len(self._telemetry) and self._telemetry[cut][0] < now - GPU_SAMPLE_KEEP_S:
+        while cut < len(rows) and rows[cut][0] < now - GPU_SAMPLE_KEEP_S:
             cut += 1
         if cut:
-            del self._telemetry[:cut]
-        return list(self._telemetry)  # the UI thread gets its own copy
+            del rows[:cut]
+        return list(rows)  # the UI thread gets its own copy
 
     def stop(self) -> None:
         self._halt.set()
@@ -93,7 +98,8 @@ class Poller(threading.Thread):
                 profiles = [dict(r) for r in conn.execute("SELECT * FROM profiles ORDER BY id DESC LIMIT 200")]
                 snap = Snapshot(time.time(), status, history, profiles, self._read_telemetry(q),
                                 energy_hours=q.energy_hours(time.time() - 25 * 3600),
-                                energy_days=[tuple(r) for r in q.energy_days(31)])
+                                energy_days=[tuple(r) for r in q.energy_days(31)],
+                                host_telemetry=self._read_telemetry(q, self._host_telemetry, q.host_history))
             except Exception as e:
                 snap = Snapshot(time.time(), error="%s: %s" % (type(e).__name__, e))
                 if q is not None:
@@ -109,5 +115,6 @@ class Poller(threading.Thread):
 def load_samples(job_id: int) -> Callable[[Queue], List[Dict[str, Any]]]:
     def fn(q: Queue) -> List[Dict[str, Any]]:
         return [dict(r) for r in q.db.conn.execute(
-            "SELECT ts, vram_mb, sm_util, gpu_util FROM job_samples WHERE job_id=? ORDER BY ts", (job_id,))]
+            "SELECT ts, vram_mb, sm_util, gpu_util, cpus, mem_mb FROM job_samples WHERE job_id=? ORDER BY ts",
+            (job_id,))]
     return fn
