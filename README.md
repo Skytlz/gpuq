@@ -458,6 +458,7 @@ gpuq history / gpuq profiles          estimates vs. measured, stored profiles
 gpuq metrics JOB [TAG-PATTERN ...] [--smooth W] [--json] [--max-points N]   training curves
 gpuq metrics JOB --tb DIR             add TensorBoard logs gpuq didn't see to a job
 gpuq energy [--days N] [--json]       GPU energy and its cost per day (energy_price, currency)
+gpuq exporter [--listen HOST:PORT] [--history N] [--once]   Prometheus metrics on /metrics
 gpuq cancel ID...                     cancel waiting / SIGTERM running
 gpuq config [key=value ...]           headroom_mb, util_cap, max_running, max_temp_c, cpu_cap, mem_headroom_mb, ...
 gpuq gui [--page monitor|queue|log|profiles|policy]
@@ -482,6 +483,29 @@ crash.
 `gpuq pause` stops the queue from starting jobs. Running jobs carry on, waiting
 jobs keep their places, new jobs join the line, and `gpuq start ID` still starts
 one by hand. `gpuq resume` (Start in the app) lets the queue go again.
+
+### Prometheus metrics
+
+`gpuq exporter` serves everything `gpuq status` knows on
+`http://127.0.0.1:9853/metrics`: the GPU (memory, utilization, temperature, power,
+energy), the queue (paused, running, waiting, finished), each running and waiting job
+(declared and measured memory and utilization, place in line, estimated start), the
+last finished jobs (`--history N`) and the processes on the GPU. Units are
+Prometheus's: bytes, seconds, joules, ratios from 0 to 1. A value that is not measured is left
+out. `gpuq exporter --once` prints the same page and exits.
+
+```yaml
+scrape_configs:
+  - job_name: gpuq
+    static_configs:
+      - targets: ["127.0.0.1:9853"]
+```
+
+It is optional and starts only when you start it. Each scrape is a scheduling pass, as with `gpuq status`.
+Run it as the user whose jobs are queued, on Windows also with the same rights (elevated if the jobs are): gpuq takes
+a process it may not look at for ended. There is no login, and job and process
+names are shown (command lines are not), so `--listen` it beyond localhost only on
+a network you trust.
 
 ### Sleep, shutdown, restart and closed terminals
 
@@ -630,7 +654,8 @@ SIGKILL, profiling, usage sampling, CPU-only jobs (with a fake computer's load,
 covers the training curves: the guard's writer hook, `metrics.log()`, `--tb`
 folders, the reader on event files written by the real torch `SummaryWriter` and
 in Keras's layout (`tests/data/tb`), the app's Training section, `gpuq metrics`,
-and whole runs from a job's program to `gpuq metrics --json`. CI runs the suite
+and whole runs from a job's program to `gpuq metrics --json`. `test_exporter.py`
+covers the Prometheus page and its server. CI runs the suite
 on Python 3.9 and 3.13, and builds the `.deb`, `.rpm` and Arch package and
 test-installs each in a clean Debian, Ubuntu, Fedora and Arch container
 (`packaging/smoke-test.sh`). The system was also validated on a real GPU with

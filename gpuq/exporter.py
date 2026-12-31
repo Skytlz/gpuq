@@ -1,0 +1,237 @@
+"""``gpuq exporter``: the queue and the GPU as Prometheus metrics.
+
+Everything `gpuq status` knows, in the text exposition format, on ``/metrics``.
+A scrape does what `gpuq status` does (one scheduling pass), so it also keeps the
+queue moving and the history filled while nothing else looks. Run it as the user whose
+jobs are queued: a process it may not look at counts as ended.
+
+Command lines are left out on purpose, they can hold secrets.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import socketserver
+import sys
+import time
+from http.server import BaseHTTPRequestHandler
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from . import __version__
+from .client import Queue
+
+DEFAULT_LISTEN = "127.0.0.1:9853"
+CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+MB = 2 ** 20
+FINISHED = ("done", "failed", "cancelled", "lost", "interrupted")
+
+Labels = Dict[str, object]
+
+
+def _escape(v: object) -> str:
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _times(v: Optional[float], factor: float) -> Optional[float]:
+    return None if v is None else v * factor
+
+
+class _Page:
+    """Collects metric families; a sample without a value (not measured) is left out."""
+
+    def __init__(self) -> None:
+        self.lines: List[str] = []
+
+    def add(self, name: str, kind: str, text: str, samples: Iterable[Tuple[Labels, Optional[float]]]) -> None:
+        rows = []
+        for labels, value in samples:
+            if value is None:
+                continue
+            tags = ",".join('%s="%s"' % (k, _escape(v)) for k, v in labels.items())
+            number = repr(value) if isinstance(value, float) else str(int(value))
+            rows.append("%s%s %s" % (name, "{%s}" % tags if tags else "", number))
+        if rows:
+            self.lines += ["# HELP %s %s" % (name, text), "# TYPE %s %s" % (name, kind)] + rows
+
+    def one(self, name: str, text: str, value: Optional[float], kind: str = "gauge") -> None:
+        self.add(name, kind, text, [({}, value)])
+
+    def text(self) -> str:
+        return "\n".join(self.lines) + "\n"
+
+
+def render(q: Queue, history: int = 20) -> str:
+    """The metrics page. ``history``: how many of the last finished jobs to list."""
+    st = q.status()
+    conn = q.db.conn
+    page = _Page()
+    page.add("gpuq_build_info", "gauge", "Version of gpuq.", [({"version": __version__}, 1)])
+
+    gpu = st["gpu"]
+    page.add("gpuq_gpu_info", "gauge", "The GPU and where its readings come from.",
+             [({"name": gpu["name"], "source": gpu["source"]}, 1)])
+    page.one("gpuq_gpu_probe_ok", "1 if the last reading of the GPU succeeded.", 0 if gpu["probe_error"] else 1)
+    page.one("gpuq_gpu_memory_total_bytes", "Memory of the GPU.", _times(gpu["total_mb"], MB))
+    page.one("gpuq_gpu_memory_used_bytes", "Memory in use, by anything.", _times(gpu["used_mb"], MB))
+    page.one("gpuq_gpu_memory_external_bytes", "Memory in use outside the queue's jobs.",
+             _times(gpu["external_mb"], MB))
+    page.one("gpuq_gpu_utilization_ratio", "GPU-Util, 0 to 1.", _times(gpu["util"], 0.01))
+    page.one("gpuq_gpu_temperature_celsius", "Temperature of the GPU.", gpu["temp_c"])
+    page.one("gpuq_gpu_power_watts", "Power draw of the board.", gpu["power_w"])
+    page.one("gpuq_gpu_power_limit_watts", "Power limit of the board.", gpu["power_limit_w"])
+    page.add("gpuq_gpu_throttled", "gauge", "1 for each reason the clocks are held down now.",
+             [({"reason": r}, 1) for r in gpu["throttle"] or ()])
+    energy = st["energy"]["total"]
+    page.one("gpuq_gpu_energy_joules_total", "Energy of the board since gpuq started measuring.",
+             energy["gpu_j"], "counter")
+    page.one("gpuq_jobs_energy_joules_total", "The part of gpuq_gpu_energy_joules_total jobs used.",
+             energy["jobs_j"], "counter")
+
+    queue, policy = st["queue"], st["policy"]
+    page.one("gpuq_queue_paused", "1 while the queue is paused.", int(queue["paused"]))
+    page.one("gpuq_queue_paused_since_seconds", "When the queue was paused, Unix time.", queue["since"])
+    page.add("gpuq_jobs", "gauge", "Jobs in the queue now (parked ones are among the waiting).",
+             [({"state": "running"}, len(st["running"])), ({"state": "waiting"}, len(st["waiting"])),
+              ({"state": "parked"}, queue["parked"])])
+    ended = dict(conn.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetchall())
+    page.add("gpuq_jobs_finished_total", "counter", "Finished jobs in the history, by how they ended.",
+             [({"state": s}, ended.get(s, 0)) for s in FINISHED])
+    page.one("gpuq_policy_headroom_bytes", "Memory the queue keeps free.", _times(policy["headroom_mb"], MB))
+    page.one("gpuq_policy_utilization_cap_ratio", "Most declared utilization of jobs side by side.",
+             _times(policy["util_cap"], 0.01))
+    page.one("gpuq_policy_max_running", "Most jobs side by side.", policy["max_running"])
+    page.one("gpuq_policy_max_temperature_celsius", "No job joins a running one from this temperature.",
+             policy["max_temp_c"])
+
+    def tag(j) -> Labels:
+        return {"id": j["id"], "name": j["name"] or ""}
+
+    running, waiting = st["running"], st["waiting"]
+    active = running + waiting
+    page.add("gpuq_job_info", "gauge", "Jobs running and waiting.",
+             [(dict(tag(j), state=j["state"], source=j["source"] or ""), 1) for j in active])
+    page.add("gpuq_job_priority", "gauge", "Priority, higher first.", [(tag(j), j["priority"]) for j in active])
+    page.add("gpuq_job_exclusive", "gauge", "1 if the job wants the whole GPU.",
+             [(tag(j), j["exclusive"]) for j in active])
+    page.add("gpuq_job_declared_memory_bytes", "gauge", "Memory the job asked for.",
+             [(tag(j), _times(j["vram_mb"], MB)) for j in active])
+    page.add("gpuq_job_declared_utilization_ratio", "gauge", "Utilization the job asked for.",
+             [(tag(j), _times(j["util"], 0.01)) for j in active])
+    page.add("gpuq_job_declared_duration_seconds", "gauge", "Runtime the job expects.",
+             [(tag(j), j["time_s"]) for j in active])
+    page.add("gpuq_job_submitted_timestamp_seconds", "gauge", "When the job was queued, Unix time.",
+             [(tag(j), j["submit_ts"]) for j in active])
+    page.add("gpuq_job_started_timestamp_seconds", "gauge", "When the running job started, Unix time.",
+             [(tag(j), j["start_ts"]) for j in running])
+    page.add("gpuq_job_memory_bytes", "gauge", "Memory the running job holds.",
+             [(tag(j), _times(j["cur_vram_mb"], MB)) for j in running])
+    page.add("gpuq_job_memory_peak_bytes", "gauge", "Most memory the running job held.",
+             [(tag(j), _times(j["peak_vram_mb"], MB)) for j in running])
+    page.add("gpuq_job_utilization_ratio", "gauge", "Mean GPU-Util while the job runs.",
+             [(tag(j), _times(j["mean_util"], 0.01)) for j in running])
+    page.add("gpuq_job_energy_joules", "gauge", "Energy of the running job so far.",
+             [(tag(j), j["energy_j"]) for j in running])
+    page.add("gpuq_job_position", "gauge", "Place of the waiting job, 1 is next.",
+             [(tag(j), j["position"]) for j in waiting])
+    page.add("gpuq_job_parked", "gauge", "1 if the waiting job's gpuq process ended.",
+             [(tag(j), int(bool(j["parked_ts"]))) for j in waiting])
+    page.add("gpuq_job_estimated_start_timestamp_seconds", "gauge", "When the waiting job should start, Unix time.",
+             [(tag(j), j["est_start"]) for j in waiting])
+
+    last = conn.execute("SELECT * FROM jobs WHERE state NOT IN ('waiting','running') "
+                        "ORDER BY end_ts DESC, id DESC LIMIT ?", (history,)).fetchall()
+    page.add("gpuq_finished_job_info", "gauge", "The last finished jobs.",
+             [(dict(tag(j), state=j["state"], source=j["source"] or ""), 1) for j in last])
+    page.add("gpuq_finished_job_submitted_timestamp_seconds", "gauge", "When the job was queued, Unix time.",
+             [(tag(j), j["submit_ts"]) for j in last])
+    page.add("gpuq_finished_job_started_timestamp_seconds", "gauge", "When the job started, Unix time.",
+             [(tag(j), j["start_ts"]) for j in last])
+    page.add("gpuq_finished_job_ended_timestamp_seconds", "gauge", "When the job ended, Unix time.",
+             [(tag(j), j["end_ts"]) for j in last])
+    page.add("gpuq_finished_job_exit_code", "gauge", "Exit code of the job.",
+             [(tag(j), j["exit_code"]) for j in last])
+    page.add("gpuq_finished_job_memory_peak_bytes", "gauge", "Most memory the job held.",
+             [(tag(j), _times(j["peak_vram_mb"], MB)) for j in last])
+    page.add("gpuq_finished_job_utilization_ratio", "gauge", "Mean GPU-Util while the job ran.",
+             [(tag(j), _times(j["mean_util"], 0.01)) for j in last])
+    page.add("gpuq_finished_job_energy_joules", "gauge", "Energy of the job.",
+             [(tag(j), j["energy_j"]) for j in last])
+
+    page.add("gpuq_process_memory_bytes", "gauge", "Memory of each process on the GPU; job is empty outside the queue.",
+             [({"pid": p["pid"], "name": p["name"], "kind": p["kind"], "job": p["job_id"] or ""},
+               _times(p["vram_mb"], MB)) for p in st["processes"]])
+    page.one("gpuq_scrape_timestamp_seconds", "When these numbers were read, Unix time.", st["now"])
+    return page.text()
+
+
+def parse_listen(text: str) -> Tuple[str, int]:
+    """``HOST:PORT``, ``[IPV6]:PORT`` or a bare port (on localhost)."""
+    host, _, port = text.rpartition(":")
+    if not port.isdigit() or int(port) > 65535:
+        raise ValueError("not HOST:PORT: %r" % text)
+    return host.strip("[]") or "127.0.0.1", int(port)
+
+
+class Server(socketserver.TCPServer):
+    """One request at a time, on the thread that owns the SQLite connection."""
+
+    # Windows would let a second exporter take over the port of the first.
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, listen: Tuple[str, int], history: int = 20):
+        if ":" in listen[0]:
+            self.address_family = socket.AF_INET6
+        self.history = history
+        self.queue: Optional[Queue] = None
+        super().__init__(listen, _Handler)
+
+    def page(self) -> str:
+        try:
+            if self.queue is None:
+                self.queue = Queue()
+            self.queue.reload_config()  # `gpuq config` applies without a restart
+            return render(self.queue, self.history)
+        except Exception:
+            if self.queue is not None:
+                self.queue.db.close()
+            self.queue = None  # a fresh connection next time
+            raise
+
+    def handle_error(self, request, client_address) -> None:
+        pass  # a client that hung up
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "gpuq/" + __version__
+    timeout = 10  # a silent client must not block the others
+    server: Server
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/metrics":
+            try:
+                self._send(200, CONTENT_TYPE, self.server.page())
+            except OSError:
+                raise
+            except Exception as e:
+                self._error("%s: %s" % (type(e).__name__, e))
+        elif path == "/":
+            self._send(200, "text/html; charset=utf-8", '<title>gpuq</title><a href="/metrics">Metrics</a>\n')
+        else:
+            self._send(404, "text/plain; charset=utf-8", "not found, see /metrics\n")
+
+    def _error(self, what: str) -> None:
+        print("%s scrape failed: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), what), file=sys.stderr, flush=True)
+        self._send(500, "text/plain; charset=utf-8", what + "\n")
+
+    def _send(self, code: int, kind: str, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args) -> None:
+        pass  # a scrape every few seconds is not news
