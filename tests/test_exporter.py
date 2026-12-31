@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,74 @@ class Exporter(unittest.TestCase):
         with urllib.request.urlopen(url + "/metrics", timeout=20) as r:
             self.assertEqual(r.status, 200)
 
+    def test_a_gpu_that_cannot_be_read_has_no_values(self):
+        q = self.queue()
+        with mock.patch.dict(os.environ, GPUQ_FAKE_GPU="not json"):
+            m = parse(exporter.render(q))
+        self.assertEqual(m["gpuq_gpu_probe_ok"], 0)
+        for name in ("memory_total_bytes", "memory_used_bytes", "memory_external_bytes", "energy_joules"):
+            self.assertNotIn("gpuq_gpu_" + name, m)
+        self.assertNotIn("gpuq_jobs_energy_joules", m)
+        m = parse(exporter.render(q))  # the same probe, readable again
+        self.assertEqual(m["gpuq_gpu_probe_ok"], 1)
+        self.assertEqual(m["gpuq_gpu_memory_used_bytes"], 1536 * MB)
+
+    def test_energy_is_a_gauge(self):
+        q = self.queue()
+        with q.db.tx() as c:
+            c.execute("INSERT INTO energy_days (day, gpu_j, jobs_j) VALUES ('2026-01-01', 500, 200)")
+        text = exporter.render(q)  # a repair can lower it, which a counter must not do
+        self.assertIn("# TYPE gpuq_gpu_energy_joules gauge\ngpuq_gpu_energy_joules 500.0\n", text)
+        self.assertIn("# TYPE gpuq_jobs_energy_joules gauge\ngpuq_jobs_energy_joules 200.0\n", text)
+
+    def test_utilization_of_a_running_job(self):
+        q = self.queue()
+        now = time.time()
+        run = self.add(q, name="train", state="running", start_ts=now - 60, pid=os.getpid())
+        with q.db.tx() as c:
+            for ago, sm, gpu in ((30, 80, 90), (20, None, 60)):
+                c.execute("INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util) VALUES (?, ?, 1, ?, ?)",
+                          (run, now - ago, sm, gpu))
+        m = parse(exporter.render(q))  # (the scrape adds a sample of its own: 40)
+        self.assertAlmostEqual(m['gpuq_job_utilization_ratio{id="%d",name="train"}' % run], 0.6)
+
+    def test_parked_jobs_count_once(self):
+        q = self.queue()
+        self.add(q, state="waiting", pid=os.getpid())
+        self.add(q, state="waiting", parked_ts=time.time())
+        q.pause()
+        m = parse(exporter.render(q))
+        self.assertEqual(sum(v for k, v in m.items() if k.startswith("gpuq_jobs{")), 2)
+        self.assertEqual(m["gpuq_jobs_parked"], 1)
+
+    def test_a_home_that_cannot_be_used_is_reported(self):
+        _, url = self.serve()
+        blocked = os.path.join(self.home, "file")
+        open(blocked, "w").close()
+        with mock.patch.dict(os.environ, GPUQ_HOME=os.path.join(blocked, "home")), \
+                mock.patch.object(sys, "stderr") as err:
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(url + "/metrics", timeout=20)
+        self.assertEqual(e.exception.code, 500)
+        e.exception.close()
+        self.assertIn("scrape failed", str(err.mock_calls))
+
+    def test_device_index_applies_without_a_restart(self):
+        server, url = self.serve()
+        for index in (0, 1):
+            with open(os.path.join(self.home, "config.json"), "w") as f:
+                json.dump({"device_index": index}, f)
+            urllib.request.urlopen(url + "/metrics", timeout=20).close()
+            self.assertEqual(server.queue.probe.index, index)
+
+    def test_a_slow_client_does_not_block_the_others(self):
+        server, url = self.serve()
+        with socket.create_connection(server.server_address[:2], timeout=20) as slow:
+            slow.sendall(b"GET /metrics HTTP/1.1\r\nX: ")  # and never the rest
+            time.sleep(0.2)
+            with urllib.request.urlopen(url + "/metrics", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+
     def test_listen(self):
         self.assertEqual(exporter.parse_listen("0.0.0.0:80"), ("0.0.0.0", 80))
         self.assertEqual(exporter.parse_listen("9000"), ("127.0.0.1", 9000))
@@ -154,6 +223,12 @@ class Exporter(unittest.TestCase):
         once = run("--once")
         self.assertEqual(once.returncode, 0, once.stderr)
         self.assertIn("gpuq_gpu_memory_total_bytes", parse(once.stdout))
+        q = self.queue()
+        self.add(q, name="t\u00e4glich", state="done", end_ts=time.time())
+        raw = subprocess.run(GPUQ + ["exporter", "--once"], stdout=subprocess.PIPE, timeout=60,
+                             env=dict(os.environ, PYTHONIOENCODING="latin-1")).stdout
+        self.assertIn("t\u00e4glich", raw.decode("utf-8"))  # whatever the console's encoding
+        self.assertNotIn(b"\r", raw)
         bad = run("--listen", "nowhere")
         self.assertEqual(bad.returncode, 2)
         self.assertIn("nowhere", bad.stderr)

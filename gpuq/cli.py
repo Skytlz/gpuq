@@ -214,7 +214,8 @@ def cmd_exporter(a, _cmd) -> int:
     from . import exporter
 
     if a.once:
-        sys.stdout.write(exporter.render(Queue(), a.history))
+        # Bytes: the format is UTF-8 with \n, whatever the console's encoding and line ends are.
+        sys.stdout.buffer.write(exporter.encode(exporter.render(Queue(), a.history)))
         return 0
     try:
         listen = exporter.parse_listen(a.listen)

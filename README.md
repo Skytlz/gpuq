@@ -492,7 +492,8 @@ energy), the queue (paused, running, waiting, finished), each running and waitin
 (declared and measured memory and utilization, place in line, estimated start), the
 last finished jobs (`--history N`) and the processes on the GPU. Units are
 Prometheus's: bytes, seconds, joules, ratios from 0 to 1. A value that is not measured is left
-out. `gpuq exporter --once` prints the same page and exits.
+out. The energy totals are gauges, because `gpuq energy --repair` can lower them.
+`gpuq exporter --once` prints the same page and exits.
 
 ```yaml
 scrape_configs:

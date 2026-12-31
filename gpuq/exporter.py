@@ -15,11 +15,13 @@ import socket
 import socketserver
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import __version__
 from .client import Queue
+from .nvml import get_probe
 
 DEFAULT_LISTEN = "127.0.0.1:9853"
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -69,31 +71,32 @@ def render(q: Queue, history: int = 20) -> str:
     page.add("gpuq_build_info", "gauge", "Version of gpuq.", [({"version": __version__}, 1)])
 
     gpu = st["gpu"]
+    read = gpu["source"] != "none"  # else the memory values are defaults, not readings
     page.add("gpuq_gpu_info", "gauge", "The GPU and where its readings come from.",
              [({"name": gpu["name"], "source": gpu["source"]}, 1)])
-    page.one("gpuq_gpu_probe_ok", "1 if the last reading of the GPU succeeded.", 0 if gpu["probe_error"] else 1)
-    page.one("gpuq_gpu_memory_total_bytes", "Memory of the GPU.", _times(gpu["total_mb"], MB))
-    page.one("gpuq_gpu_memory_used_bytes", "Memory in use, by anything.", _times(gpu["used_mb"], MB))
+    page.one("gpuq_gpu_probe_ok", "1 if the last reading of the GPU succeeded.", int(read))
+    page.one("gpuq_gpu_memory_total_bytes", "Memory of the GPU.", _times(gpu["total_mb"], MB) if read else None)
+    page.one("gpuq_gpu_memory_used_bytes", "Memory in use, by anything.", _times(gpu["used_mb"], MB) if read else None)
     page.one("gpuq_gpu_memory_external_bytes", "Memory in use outside the queue's jobs.",
-             _times(gpu["external_mb"], MB))
+             _times(gpu["external_mb"], MB) if read else None)
     page.one("gpuq_gpu_utilization_ratio", "GPU-Util, 0 to 1.", _times(gpu["util"], 0.01))
     page.one("gpuq_gpu_temperature_celsius", "Temperature of the GPU.", gpu["temp_c"])
     page.one("gpuq_gpu_power_watts", "Power draw of the board.", gpu["power_w"])
     page.one("gpuq_gpu_power_limit_watts", "Power limit of the board.", gpu["power_limit_w"])
     page.add("gpuq_gpu_throttled", "gauge", "1 for each reason the clocks are held down now.",
              [({"reason": r}, 1) for r in gpu["throttle"] or ()])
-    energy = st["energy"]["total"]
-    page.one("gpuq_gpu_energy_joules_total", "Energy of the board since gpuq started measuring.",
-             energy["gpu_j"], "counter")
-    page.one("gpuq_jobs_energy_joules_total", "The part of gpuq_gpu_energy_joules_total jobs used.",
-             energy["jobs_j"], "counter")
+    energy = st["energy"]["total"] if st["energy"]["since"] else {"gpu_j": None, "jobs_j": None}
+    # Gauges: a repair lowers them, which a counter must not do.
+    page.one("gpuq_gpu_energy_joules", "Energy of the board since gpuq started measuring (a repair can lower it).",
+             energy["gpu_j"])
+    page.one("gpuq_jobs_energy_joules", "The part of gpuq_gpu_energy_joules jobs used.", energy["jobs_j"])
 
     queue, policy = st["queue"], st["policy"]
     page.one("gpuq_queue_paused", "1 while the queue is paused.", int(queue["paused"]))
     page.one("gpuq_queue_paused_since_seconds", "When the queue was paused, Unix time.", queue["since"])
     page.add("gpuq_jobs", "gauge", "Jobs in the queue now (parked ones are among the waiting).",
-             [({"state": "running"}, len(st["running"])), ({"state": "waiting"}, len(st["waiting"])),
-              ({"state": "parked"}, queue["parked"])])
+             [({"state": "running"}, len(st["running"])), ({"state": "waiting"}, len(st["waiting"]))])
+    page.one("gpuq_jobs_parked", "Waiting jobs whose gpuq process ended.", queue["parked"])
     ended = dict(conn.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetchall())
     page.add("gpuq_jobs_finished_total", "counter", "Finished jobs in the history, by how they ended.",
              [({"state": s}, ended.get(s, 0)) for s in FINISHED])
@@ -128,8 +131,11 @@ def render(q: Queue, history: int = 20) -> str:
              [(tag(j), _times(j["cur_vram_mb"], MB)) for j in running])
     page.add("gpuq_job_memory_peak_bytes", "gauge", "Most memory the running job held.",
              [(tag(j), _times(j["peak_vram_mb"], MB)) for j in running])
+    # jobs.mean_util is written when a job ends; until then the mean is that of its samples.
+    mean_util = {j["id"]: conn.execute("SELECT AVG(COALESCE(sm_util, gpu_util)) FROM job_samples WHERE job_id=?",
+                                       (j["id"],)).fetchone()[0] for j in running}
     page.add("gpuq_job_utilization_ratio", "gauge", "Mean GPU-Util while the job runs.",
-             [(tag(j), _times(j["mean_util"], 0.01)) for j in running])
+             [(tag(j), _times(mean_util[j["id"]], 0.01)) for j in running])
     page.add("gpuq_job_energy_joules", "gauge", "Energy of the running job so far.",
              [(tag(j), j["energy_j"]) for j in running])
     page.add("gpuq_job_position", "gauge", "Place of the waiting job, 1 is next.",
@@ -165,6 +171,10 @@ def render(q: Queue, history: int = 20) -> str:
     return page.text()
 
 
+def encode(text: str) -> bytes:
+    return text.encode("utf-8", "replace")
+
+
 def parse_listen(text: str) -> Tuple[str, int]:
     """``HOST:PORT``, ``[IPV6]:PORT`` or a bare port (on localhost)."""
     host, _, port = text.rpartition(":")
@@ -173,8 +183,11 @@ def parse_listen(text: str) -> Tuple[str, int]:
     return host.strip("[]") or "127.0.0.1", int(port)
 
 
-class Server(socketserver.TCPServer):
-    """One request at a time, on the thread that owns the SQLite connection."""
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """A thread for each client, so a slow one doesn't hold up the others. The pages are made
+    one at a time on a thread of their own, which owns the SQLite connection."""
+
+    daemon_threads = True
 
     # Windows would let a second exporter take over the port of the first.
     allow_reuse_address = os.name != "nt"
@@ -184,38 +197,52 @@ class Server(socketserver.TCPServer):
             self.address_family = socket.AF_INET6
         self.history = history
         self.queue: Optional[Queue] = None
+        self._pages = ThreadPoolExecutor(max_workers=1)
         super().__init__(listen, _Handler)
 
     def page(self) -> str:
+        return self._pages.submit(self._page).result()
+
+    def _page(self) -> str:
         try:
             if self.queue is None:
                 self.queue = Queue()
             self.queue.reload_config()  # `gpuq config` applies without a restart
+            self.queue.probe = get_probe(int(self.queue.cfg.get("device_index", 0)))
             return render(self.queue, self.history)
         except Exception:
-            if self.queue is not None:
-                self.queue.db.close()
-            self.queue = None  # a fresh connection next time
+            self._close_queue()  # a fresh connection next time
             raise
 
+    def _close_queue(self) -> None:
+        q, self.queue = self.queue, None
+        if q is not None:
+            q.db.close()
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._pages.submit(self._close_queue)
+        self._pages.shutdown()
+
     def handle_error(self, request, client_address) -> None:
-        pass  # a client that hung up
+        if not isinstance(sys.exc_info()[1], OSError):  # (that is a client that hung up)
+            super().handle_error(request, client_address)
 
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "gpuq/" + __version__
-    timeout = 10  # a silent client must not block the others
+    timeout = 10  # a silent client is dropped
     server: Server
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/metrics":
             try:
-                self._send(200, CONTENT_TYPE, self.server.page())
-            except OSError:
-                raise
+                page = self.server.page()
             except Exception as e:
                 self._error("%s: %s" % (type(e).__name__, e))
+            else:
+                self._send(200, CONTENT_TYPE, page)
         elif path == "/":
             self._send(200, "text/html; charset=utf-8", '<title>gpuq</title><a href="/metrics">Metrics</a>\n')
         else:
@@ -226,7 +253,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(500, "text/plain; charset=utf-8", what + "\n")
 
     def _send(self, code: int, kind: str, text: str) -> None:
-        body = text.encode("utf-8")
+        body = encode(text)
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
