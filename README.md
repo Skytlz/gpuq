@@ -19,7 +19,7 @@ Heavy CPU jobs can queue too, for cores and RAM.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/monitor-dark.png">
-  <img alt="The GPU Queue app: live GPU utilization, VRAM, temperature and power charts, with VRAM split between queued jobs and everything else" src="docs/screenshots/monitor-light.png">
+  <img alt="The GPU Queue app: live GPU utilization, VRAM, temperature, power, CPU and RAM charts, with VRAM, cores and RAM split between queued jobs and everything else" src="docs/screenshots/monitor-light.png">
 </picture>
 
 Renders, training runs, simulations, notebooks and AI coding agents that share one
@@ -96,7 +96,7 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 <tr>
 <td width="50%" valign="top"><img src="docs/screenshots/queue-light.png" alt="Queue page: capacity meters, running jobs with progress, waiting jobs with ETAs"><br>
 <b>Queue</b>: capacity left (GPU, cores and RAM), running jobs against their time estimates, waiting jobs in order with ETAs.</td>
-<td width="50%" valign="top"><img src="docs/screenshots/job-dark.png" alt="Job details: VRAM and GPU use over the run"><br>
+<td width="50%" valign="top"><img src="docs/screenshots/job-dark.png" alt="Job details: result, runtime, VRAM, GPU use, cores, RAM and energy, with charts over the run"><br>
 <b>Job details</b>: VRAM, GPU use, cores and RAM over the whole run (cores and RAM alone for a CPU-only job), against the estimates it was submitted with, and the job's <a href="#training-curves">training curves</a> when it logs any.</td>
 </tr>
 <tr>
@@ -104,6 +104,12 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 <b>Programs on the GPU</b>: queued jobs, and everything outside the queue (desktop, browser, other GPU programs).</td>
 <td valign="top"><img src="docs/screenshots/log-dark.png" alt="Job log table"><br>
 <b>Job Log</b>: every job's result, wait, runtime, peak VRAM, average GPU use, average cores, peak RAM and energy (and its cost), with exceeded estimates flagged.</td>
+</tr>
+<tr>
+<td valign="top"><img src="docs/screenshots/profiles-light.png" alt="Profiles page: measured jobs, one opened to show its figures and the recommended command"><br>
+<b>Profiles</b>: what <code>gpuq profile</code> measured (VRAM, GPU saturation, cores, RAM, runtime), and the <code>gpuq run</code> flags it recommends, ready to copy.</td>
+<td valign="top"><img src="docs/screenshots/policy-dark.png" alt="Policy page: scheduling limits, cores and RAM for jobs, electricity price"><br>
+<b>Policy</b>: the limits every gpuq client shares: VRAM headroom, GPU jobs at once, thermal hold, cores and RAM for jobs, and the price of electricity.</td>
 </tr>
 </table>
 
@@ -132,7 +138,7 @@ other jobs are running, since gpuq then doesn't check that it fits. The pause
 button in the header pauses or starts the whole queue. The window adapts down to
 phone width.
 
-<sub>Screenshots show a staged demo session: simulated GPU telemetry, with placeholder scripts as the queued jobs.</sub>
+<sub>Screenshots show a staged demo session: simulated GPU, CPU and RAM readings, with made-up jobs.</sub>
 
 ## How it works
 
