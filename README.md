@@ -4,8 +4,8 @@
 
 # gpuq
 
-**A queue that every CUDA program on a shared NVIDIA GPU goes through,<br>
-so jobs run side by side when they fit and wait their turn when they don't.<br>
+**A queue for everything that shares an NVIDIA GPU: renders, training runs, simulations.<br>
+Jobs run side by side when they fit and wait their turn when they don't.<br>
 Heavy CPU jobs can queue too, for cores and RAM.**
 
 [![tests](https://github.com/Skytlz/gpuq/actions/workflows/tests.yml/badge.svg)](https://github.com/Skytlz/gpuq/actions/workflows/tests.yml)
@@ -22,17 +22,18 @@ Heavy CPU jobs can queue too, for cores and RAM.**
   <img alt="The GPU Queue app: live GPU utilization, VRAM, temperature and power charts, with VRAM split between queued jobs and everything else" src="docs/screenshots/monitor-light.png">
 </picture>
 
-Training runs, notebooks and AI coding agents that share one GPU get in each
-other's way. Two jobs that don't fit crash with out-of-memory errors, two that
+Renders, training runs, simulations, notebooks and AI coding agents that share one
+GPU get in each other's way. Two jobs that don't fit crash with out-of-memory errors, two that
 do fit slow each other down by time-slicing, and the card spends the afternoon
-at its power limit. **gpuq** puts every CUDA Python program through one queue
-that knows what each job needs, **measured rather than guessed**, and admits work
-only when it fits. Builds, simulations and other heavy CPU jobs can go through the
-same queue, so they don't slow each other down or starve the GPU jobs.
+at its power limit. **gpuq** puts them through one queue that knows what each
+job needs, **measured rather than guessed**, and admits work only when it fits. Builds
+and other heavy CPU jobs can go through the same queue, so they don't slow each other down or starve the GPU jobs.
 
 ## Highlights
 
-- **Nothing slips past.** A small `sitecustomize` hook catches the first CUDA
+- **Any GPU program.** Put `gpuq run` in front of the command: a Blender render, a
+  training script, a simulation, your own CUDA binary. Nothing in the program changes.
+- **Python is caught by itself.** A small `sitecustomize` hook catches the first CUDA
   use of any Python program (PyTorch, CuPy, JAX, TensorFlow, Numba) that wasn't
   started through gpuq, and queues it. CPU-only code is never touched.
 - **Heavy CPU jobs too.** Every job also needs cores and RAM, and a CPU-only job
@@ -51,24 +52,28 @@ same queue, so they don't slow each other down or starve the GPU jobs.
 - **See everything.** A GTK 4 / libadwaita app shows live GPU charts, every
   process on the GPU (queued or not), the cores and RAM in use, the queue with
   ETAs, a log of every job with the VRAM, GPU time, cores and RAM it really
-  used, and each job's training curves (loss, KL, return, ...), found in its
+  used, and for training jobs their curves (loss, KL, return, ...), found in their
   TensorBoard logs.
 - **Made for AI agents.** A drop-in [`CLAUDE.md` policy](docs/claude-gpu-policy.md)
   makes every Claude Code session measure its GPU jobs and heavy CPU jobs and
   queue them.
 - **Zero dependencies.** Standard-library Python, so the guard works inside
-  whatever interpreter or venv the CUDA program uses.
+  whatever interpreter or venv a Python program uses.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/Skytlz/gpuq.git && cd gpuq
-./bin/gpuq install     # gpuq on PATH, the CUDA guard for shells and desktop apps, the app entry
+./bin/gpuq install     # gpuq on PATH, the Python guard for shells and desktop apps, the app entry
 # open a new terminal, then
 gpuq doctor            # checks the guard, the queue database and GPU telemetry
 
 gpuq profile --extrapolate 20/5000 -- python train.py --max-steps 20   # measure a short run
 gpuq run --from-profile 1 -- python train.py                           # queue the real run
+
+gpuq profile --extrapolate 3/250 -- blender -b scene.blend -s 1 -e 3 -a    # the same for a render: 3 frames,
+gpuq run --from-profile 2 -- blender -b scene.blend -s 1 -e 250 -a         # then all 250
+
 gpuq status                                                            # running, waiting, ETAs
 
 gpuq run --no-gpu --cpus 8 --mem 4G --time 10m -- make -j8             # a CPU job: waits for cores and RAM
@@ -76,10 +81,12 @@ gpuq run --no-gpu --cpus 8 --mem 4G --time 10m -- make -j8             # a CPU j
 
 Prefer a package? There are [`.deb`, `.rpm` and Arch builds](#packages).
 
-Programs started without gpuq still go through the queue. Without estimates
-they are queued as **exclusive** (the whole GPU), so measuring first gets a job
-on the GPU sooner. A script can also declare itself:
-`GPUQ_VRAM=2G GPUQ_UTIL=40 GPUQ_TIME=10m python script.py`.
+Python programs that use CUDA go through the queue even when started without gpuq.
+Without estimates they are queued as **exclusive** (the whole GPU), so measuring first
+gets a job on the GPU sooner. A script can also declare itself:
+`GPUQ_VRAM=2G GPUQ_UTIL=40 GPUQ_TIME=10m python script.py`. Other programs, Blender
+among them, are queued only when you start them with `gpuq run`; started without it,
+they count as VRAM in use outside the queue.
 
 ## The desktop app
 
@@ -94,7 +101,7 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 </tr>
 <tr>
 <td valign="top"><img src="docs/screenshots/programs-dark.png" alt="Programs on the GPU, split into queued jobs and programs outside the queue"><br>
-<b>Programs on the GPU</b>: queued jobs, and everything outside the queue (desktop, browser, other CUDA users).</td>
+<b>Programs on the GPU</b>: queued jobs, and everything outside the queue (desktop, browser, other GPU programs).</td>
 <td valign="top"><img src="docs/screenshots/log-dark.png" alt="Job log table"><br>
 <b>Job Log</b>: every job's result, wait, runtime, peak VRAM, average GPU use, average cores, peak RAM and energy (and its cost), with exceeded estimates flagged.</td>
 </tr>
@@ -156,8 +163,8 @@ alive.
 | **Wrapper** (`gpuq run`) | Jobs submitted with estimates | Queues with declared VRAM / saturation / cores / RAM / runtime, or with `--no-gpu` for cores and RAM alone, runs the command when admitted, records its real usage, and warns on overruns. The guard inside the child sees that an ancestor holds a GPU slot and lets it through. |
 | **Policy** ([`docs/claude-gpu-policy.md`](docs/claude-gpu-policy.md)) | Claude Code sessions | Copied into `~/.claude/CLAUDE.md`: every session measures VRAM, GPU saturation and time to complete with `gpuq profile` before submitting with `gpuq run`, and does the same with `--no-gpu` for heavy CPU jobs. The guard prints a reminder when a Claude session skips this. |
 
-Not covered: CPU work (queue it yourself, see [CPU jobs](#cpu-jobs)), non-Python
-CUDA binaries (wrap them in `gpuq run`), and Python started with `-I`/`-E`/`-S`
+Not covered: CPU work (queue it yourself, see [CPU jobs](#cpu-jobs)), GPU programs that
+aren't Python scripts, like Blender (start them with `gpuq run`), and Python started with `-I`/`-E`/`-S`
 or with a scrubbed `PYTHONPATH`. `GPUQ_DISABLE=1` is an emergency escape hatch.
 
 ### Admission policy (`gpuq/scheduler.py`)
@@ -215,7 +222,7 @@ Runs the command **exclusively** (a clean measurement that throttles nobody: no
 other GPU job runs, and unless you give `--cpus` no CPU-only job starts next to
 it, though one already running carries on) and samples NVML every 0.2 s:
 
-* **Peak VRAM**: memory of the whole process tree, CUDA context included,
+* **Peak VRAM**: memory of the whole process tree, driver overhead (the CUDA context) included,
   cross-checked against `torch.cuda.max_memory_reserved()` collected by the
   guard at exit.
 * **GPU saturation**: mean / p90 / max GPU-Util while the job holds GPU memory
