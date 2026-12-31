@@ -72,10 +72,10 @@ class PowerModel:
 
 
 def _moments(c: sqlite3.Connection, t0: float, t1: float) -> List[list]:
-    """[ts, device GPU-Util, {job: SM %}] for the job samples from t0 to t1, one entry per
-    scheduling pass (the jobs it sampled within a second)."""
-    rows = c.execute("SELECT ts, job_id, gpu_util, sm_util FROM job_samples WHERE ts >= ? AND ts < ? ORDER BY ts",
-                     (t0, t1)).fetchall()
+    """[ts, device GPU-Util, {job: SM %}] for the GPU jobs' samples from t0 to t1, one entry per
+    scheduling pass (the jobs it sampled within a second). CPU-only jobs get no GPU energy."""
+    rows = c.execute("SELECT s.ts, s.job_id, s.gpu_util, s.sm_util FROM job_samples s JOIN jobs j ON j.id = s.job_id"
+                     " WHERE j.gpu AND s.ts >= ? AND s.ts < ? ORDER BY s.ts", (t0, t1)).fetchall()
     out: List[list] = []
     for ts, jid, gu, sm in rows:
         if out and ts - out[-1][0] < 1.0:

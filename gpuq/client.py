@@ -404,12 +404,14 @@ def _record_host(c: sqlite3.Connection, hr: host.HostReading, q_cpus: float, q_m
 
 
 def _summarize(c: sqlite3.Connection, job_id: int) -> None:
-    """Fold a job's usage samples into its row (peak VRAM, mean utilization)."""
+    """Fold a job's usage samples into its row (peak VRAM, mean utilization). A CPU-only job's
+    mean is of its own processes' SM % only (an older gpuq sampled the whole GPU's for it)."""
     c.execute(
         """UPDATE jobs SET
              peak_vram_mb = MAX(COALESCE(peak_vram_mb, 0),
                                 COALESCE((SELECT MAX(vram_mb) FROM job_samples WHERE job_id=:id), 0)),
-             mean_util = COALESCE((SELECT AVG(COALESCE(sm_util, gpu_util)) FROM job_samples WHERE job_id=:id),
+             mean_util = COALESCE((SELECT AVG(COALESCE(sm_util, CASE WHEN jobs.gpu THEN gpu_util END))
+                                   FROM job_samples WHERE job_id=:id),
                                   mean_util)
            WHERE id=:id""",
         {"id": job_id},
@@ -568,13 +570,15 @@ class Queue:
                     # At most one sample per job every SAMPLE_EVERY_S, whichever client records it.
                     gpu_ok = snap.source != "none"
                     sm_util = sm.get(r["id"], 0 if (snap.proc_util and mb) else None) if gpu_ok else None
+                    # The whole GPU's GPU-Util stands in for a GPU job's own, not for a CPU-only job's.
+                    gpu_util = snap.util if gpu_ok and r["gpu"] else None
                     cpus, mem = jobs_now.get(r["id"], (None, None))
                     ts = snap.ts if gpu_ok else hr.ts
                     c.execute(
                         """INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util, cpus, mem_mb)
                            SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS
                              (SELECT 1 FROM job_samples WHERE job_id=? AND ts > ?)""",
-                        (r["id"], ts, mb if gpu_ok else None, sm_util, snap.util if gpu_ok else None,
+                        (r["id"], ts, mb if gpu_ok else None, sm_util, gpu_util,
                          round(cpus, 3) if cpus is not None and hr is not None else None,
                          mem if hr is not None else None, r["id"], ts - SAMPLE_EVERY_S + 0.25),
                     )

@@ -597,6 +597,32 @@ class QueueControls(Base):
         conn.close()
         self.assertTrue({"queue_pos", "cancel_ts", "log_path", "parked_ts", "energy_j"} <= cols, cols)
 
+    def test_v12_database_drops_the_gpus_utilization_from_cpu_only_jobs(self):
+        from gpuq import client, db
+
+        q = client.Queue(db.DB(os.path.join(self.home, "queue.db")))
+        rows = [("cpu", 0, 95, [(None, 95)] * 3),           # the whole GPU's, as its own
+                ("cpu-on-gpu", 0, 40, [(2, 40), (4, 40)]),  # its own processes used the GPU a little
+                ("gpu", 1, 95, [(None, 95)] * 3)]
+        ids = {}
+        with q.db.tx() as c:
+            for name, gpu, mean, samples in rows:
+                ids[name] = c.execute("INSERT INTO jobs (name, state, submit_ts, gpu, mean_util) VALUES (?, 'done', 1, ?, ?)",
+                                      (name, gpu, mean)).lastrowid
+                c.executemany("INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util) VALUES (?, ?, 0, ?, ?)",
+                              [(ids[name], 1 + i, sm, gu) for i, (sm, gu) in enumerate(samples)])
+            c.execute("PRAGMA user_version=12")
+        q.db.close()
+        r = self.gpuq("status", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conn = sqlite3.connect(os.path.join(self.home, "queue.db"))
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        mean = dict(conn.execute("SELECT name, mean_util FROM jobs"))
+        self.assertEqual(mean, {"cpu": None, "cpu-on-gpu": 3, "gpu": 95})
+        util = dict(conn.execute("SELECT job_id, COUNT(gpu_util) FROM job_samples GROUP BY job_id"))
+        conn.close()
+        self.assertEqual((util[ids["cpu"]], util[ids["cpu-on-gpu"]], util[ids["gpu"]]), (0, 0, 3))
+
     def test_v4_database_from_the_windows_port_branch_is_migrated(self):
         self._migrate(4, "cancel_ts")
 
@@ -1011,6 +1037,25 @@ class CpuJobs(Base):
         self.wait_all([gpu, cpu])
         a, b = self.jobs()
         self.assertTrue(self.overlap(a, b))
+
+    def test_cpu_jobs_dont_take_the_gpus_utilization_for_their_own(self):
+        # Without per-process readings a GPU job gets the whole GPU's GPU-Util; a CPU-only job, none.
+        self.env["GPUQ_FAKE_GPU"] = json.dumps({"total_mb": 12288, "used_mb": 1536, "util": 95})
+        sleep = [sys.executable, "-c", "import time; time.sleep(2.5)"]
+        procs = [self.run_cpu("--cpus", "1", "--time", "10s", cmd=sleep),
+                 self.spawn(GPUQ + ["run", "--vram", "1G", "--util", "10", "--time", "10s", "--"] + sleep)]
+        self.wait_all(procs)
+        cpu, gpu = sorted(self.jobs(), key=lambda j: j["gpu"])
+        self.assertEqual((cpu["gpu"], gpu["gpu"]), (0, 1))
+        self.assertIsNone(cpu["mean_util"])
+        self.assertEqual(gpu["mean_util"], 95)
+        conn = sqlite3.connect(os.path.join(self.home, "queue.db"))
+        samples = dict((jid, (n, with_util)) for jid, n, with_util in conn.execute(
+            "SELECT job_id, COUNT(*), COUNT(gpu_util) FROM job_samples GROUP BY job_id"))
+        conn.close()
+        self.assertGreater(samples[cpu["id"]][0], 0)
+        self.assertEqual(samples[cpu["id"]][1], 0)
+        self.assertGreater(samples[gpu["id"]][1], 0)
 
     def test_thread_pools_get_the_cores(self):
         show = [sys.executable, "-c", "import os; print(os.environ.get('OMP_NUM_THREADS'), "
@@ -1456,6 +1501,30 @@ class Energy(Base):
             self.assertAlmostEqual(self.energy(q, jid), 2 * 396e3, delta=5e3)
             r = subprocess.run(GPUQ + ["energy", "--repair"], env=env, capture_output=True, text=True, timeout=60)
             self.assertIn("nothing to repair", r.stdout)
+            q.db.close()
+
+    def test_a_repair_gives_cpu_only_jobs_no_gpu_energy(self):
+        from unittest import mock
+
+        from gpuq import energy_repair
+
+        with mock.patch.dict(os.environ, GPUQ_HOME=self.home, GPUQ_FAKE_GPU="@" + self.fake):
+            self.gpu(power_limit_w=220)
+            q = self.queue()
+            jid, h, old = self.stage_bad_hours(q)
+            # A CPU-only job beside it, sampled as an older gpuq did (the whole GPU's GPU-Util), and
+            # no per-process readings: the GPU's energy would be split between the two.
+            cpu = q.submit(name="c", cmd="x", source="run", vram_mb=None, util=0, time_s=60, exclusive=False, gpu=False)
+            with q.db.tx() as c:
+                c.execute("UPDATE jobs SET state='done', start_ts=?, end_ts=? WHERE id=?", (old, h + 3600, cpu))
+                c.execute("UPDATE job_samples SET sm_util=NULL WHERE job_id=?", (jid,))
+                for start in (old, h):
+                    c.executemany("INSERT INTO job_samples (job_id, ts, vram_mb, sm_util, gpu_util) VALUES (?,?,0,NULL,50)",
+                                  [(cpu, start + t) for t in range(0, 3600, 2)])
+            with q.db.tx() as c:
+                energy_repair.repair(c, 220.0)
+            self.assertEqual(self.energy(q, cpu), 0.0)
+            self.assertAlmostEqual(self.energy(q, jid), 2 * 396e3, delta=5e3)
             q.db.close()
 
     def test_a_whole_counter_added_by_an_older_gpuq_is_taken_back_as_energy_is_counted(self):

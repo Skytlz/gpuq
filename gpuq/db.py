@@ -175,8 +175,9 @@ CREATE TABLE IF NOT EXISTS profiles (
 # database at either version gets the column it lacks. 7: jobs.parked_ts, queue_state.
 # 8: gpu_samples. 9: energy_days, jobs.energy_j. 10: energy_hours. 11: triggers holding a
 # paused queue and parked jobs against older gpuq processes. 12: cores and RAM (jobs,
-# job_samples, profiles, host_samples).
-SCHEMA_VERSION = 12
+# job_samples, profiles, host_samples). 13: no new columns; CPU-only jobs' GPU readings
+# corrected (see _initialize).
+SCHEMA_VERSION = 13
 ADDED_COLUMNS = (("log_path", "TEXT"), ("cancel_ts", "REAL"), ("queue_pos", "REAL"), ("parked_ts", "REAL"),
                  ("energy_j", "REAL"), ("gpu", "INTEGER NOT NULL DEFAULT 1"), ("cpus", "REAL"),
                  ("mem_mb", "INTEGER"), ("cur_cpus", "REAL"), ("cpu_s", "REAL"), ("cpu_raw_s", "REAL"),
@@ -257,6 +258,12 @@ class DB:
                     for name, decl in added:
                         if name not in have:
                             self.conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, decl))
+                # 13: up to 12, a CPU-only job's samples held the whole GPU's GPU-Util as its own,
+                # and its mean_util was their mean. Keep what its own processes did on the GPU.
+                self.conn.execute("UPDATE job_samples SET gpu_util=NULL WHERE gpu_util IS NOT NULL"
+                                  " AND job_id IN (SELECT id FROM jobs WHERE NOT gpu)")
+                self.conn.execute("UPDATE jobs SET mean_util=(SELECT AVG(sm_util) FROM job_samples WHERE job_id=jobs.id)"
+                                  " WHERE NOT gpu AND mean_util IS NOT NULL")
                 self.conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
                 try:
                     os.chmod(self.path, 0o600)
