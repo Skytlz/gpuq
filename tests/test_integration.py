@@ -1070,10 +1070,13 @@ class CpuJobs(Base):
     def test_programs_a_claude_session_sent_to_the_background_are_marked(self):
         from gpuq import host
         env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
-        code = [sys.executable, "-c", "import time; time.sleep(30)"]
-        plain = subprocess.Popen(code, env=env, start_new_session=True)
-        claude = subprocess.Popen(code, env=dict(env, CLAUDECODE="1"), start_new_session=True)
+        code = [sys.executable, "-c", "import time; print(flush=True); time.sleep(30)"]
+        plain = subprocess.Popen(code, env=env, start_new_session=True, stdout=subprocess.PIPE)
+        claude = subprocess.Popen(code, env=dict(env, CLAUDECODE="1"), start_new_session=True,
+                                  stdout=subprocess.PIPE)
         try:
+            for p in (plain, claude):
+                p.stdout.readline()  # it runs: until then its environment can read as empty
             detached = {}  # no parent process leads to a `claude` process
             self.assertFalse(host._in_claude(plain.pid, detached))
             self.assertTrue(host._in_claude(claude.pid, detached))
@@ -1082,6 +1085,7 @@ class CpuJobs(Base):
             for p in (plain, claude):
                 p.kill()
                 p.wait()
+                p.stdout.close()
 
     @unittest.skipIf(WINDOWS, "processes are measured from /proc")
     def test_a_jobs_processes_are_measured(self):
