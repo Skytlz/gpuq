@@ -861,7 +861,7 @@ class PauseAndRestart(Base):
         self.gpuq("config", "max_running=1")
         wait, j_wait = self.queue("was-waiting")
         self.gpuq("status")  # the queue records this boot
-        for p in (run, wait):  # the power goes out
+        for p in (wait, run):  # the power goes out (in this order: the waiting job would take a free slot)
             p.kill()
             p.communicate(timeout=10)
         self.gpuq("config", "max_running=4")
