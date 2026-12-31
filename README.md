@@ -5,7 +5,8 @@
 # gpuq
 
 **A queue that every CUDA program on a shared NVIDIA GPU goes through,<br>
-so jobs run side by side when they fit and wait their turn when they don't.**
+so jobs run side by side when they fit and wait their turn when they don't.<br>
+Heavy CPU jobs can queue too, for cores and RAM.**
 
 [![tests](https://github.com/Skytlz/gpuq/actions/workflows/tests.yml/badge.svg)](https://github.com/Skytlz/gpuq/actions/workflows/tests.yml)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white)
@@ -26,7 +27,8 @@ other's way. Two jobs that don't fit crash with out-of-memory errors, two that
 do fit slow each other down by time-slicing, and the card spends the afternoon
 at its power limit. **gpuq** puts every CUDA Python program through one queue
 that knows what each job needs, **measured rather than guessed**, and admits work
-only when it fits.
+only when it fits. Builds, simulations and other heavy CPU jobs can go through the
+same queue, so they don't slow each other down or starve the GPU jobs.
 
 ## Highlights
 
@@ -38,8 +40,8 @@ only when it fits.
   queue count against what jobs may use, and a job's thread pools are sized to its
   cores. See [CPU jobs](#cpu-jobs).
 - **Measure, then run.** `gpuq profile` runs a short version of your job alone
-  on the GPU, reports peak VRAM, GPU saturation and the extrapolated runtime,
-  and prints the exact flags for `gpuq run`.
+  on the GPU, reports peak VRAM, GPU saturation, cores, RAM and the extrapolated
+  runtime, and prints the exact flags for `gpuq run`.
 - **Packs the card safely.** Admission by VRAM budget (with headroom kept for
   the desktop), a saturation cap, job slots, priorities, EASY backfill and a
   thermal hold, with an ETA for every waiting job.
@@ -47,11 +49,13 @@ only when it fits.
   an SQLite transaction. There is nothing to keep alive; jobs whose owner died
   are reaped, and a reused PID is never mistaken for its owner.
 - **See everything.** A GTK 4 / libadwaita app shows live GPU charts, every
-  process on the GPU (queued or not), the queue with ETAs, a log of every job
-  with the VRAM and GPU time it really used, and each job's training curves
-  (loss, KL, return, ...), found in its TensorBoard logs.
+  process on the GPU (queued or not), the cores and RAM in use, the queue with
+  ETAs, a log of every job with the VRAM, GPU time, cores and RAM it really
+  used, and each job's training curves (loss, KL, return, ...), found in its
+  TensorBoard logs.
 - **Made for AI agents.** A drop-in [`CLAUDE.md` policy](docs/claude-gpu-policy.md)
-  makes every Claude Code session measure its GPU jobs and queue them.
+  makes every Claude Code session measure its GPU jobs and heavy CPU jobs and
+  queue them.
 - **Zero dependencies.** Standard-library Python, so the guard works inside
   whatever interpreter or venv the CUDA program uses.
 
@@ -66,6 +70,8 @@ gpuq doctor            # checks the guard, the queue database and GPU telemetry
 gpuq profile --extrapolate 20/5000 -- python train.py --max-steps 20   # measure a short run
 gpuq run --from-profile 1 -- python train.py                           # queue the real run
 gpuq status                                                            # running, waiting, ETAs
+
+gpuq run --no-gpu --cpus 8 --mem 4G --time 10m -- make -j8             # a CPU job: waits for cores and RAM
 ```
 
 Prefer a package? There are [`.deb`, `.rpm` and Arch builds](#packages).
@@ -82,36 +88,42 @@ Run `gpuq gui`, or open **GPU Queue** from the app grid.
 <table>
 <tr>
 <td width="50%" valign="top"><img src="docs/screenshots/queue-light.png" alt="Queue page: capacity meters, running jobs with progress, waiting jobs with ETAs"><br>
-<b>Queue</b>: capacity left, running jobs against their time estimates, waiting jobs in order with ETAs.</td>
+<b>Queue</b>: capacity left (GPU, cores and RAM), running jobs against their time estimates, waiting jobs in order with ETAs.</td>
 <td width="50%" valign="top"><img src="docs/screenshots/job-dark.png" alt="Job details: VRAM and GPU use over the run"><br>
-<b>Job details</b>: VRAM and GPU use over the whole run, against the estimates it was submitted with, and the job's <a href="#training-curves">training curves</a> when it logs any.</td>
+<b>Job details</b>: VRAM, GPU use, cores and RAM over the whole run (cores and RAM alone for a CPU-only job), against the estimates it was submitted with, and the job's <a href="#training-curves">training curves</a> when it logs any.</td>
 </tr>
 <tr>
 <td valign="top"><img src="docs/screenshots/programs-dark.png" alt="Programs on the GPU, split into queued jobs and programs outside the queue"><br>
 <b>Programs on the GPU</b>: queued jobs, and everything outside the queue (desktop, browser, other CUDA users).</td>
 <td valign="top"><img src="docs/screenshots/log-dark.png" alt="Job log table"><br>
-<b>Job Log</b>: every job's result, wait, runtime, peak VRAM, average GPU use and energy (and its cost), with exceeded estimates flagged.</td>
+<b>Job Log</b>: every job's result, wait, runtime, peak VRAM, average GPU use, average cores, peak RAM and energy (and its cost), with exceeded estimates flagged.</td>
 </tr>
 </table>
 
 The Monitor page charts GPU use, VRAM, temperature and power over the last 1, 5
 or 15 minutes from the app's own samples (about one a second), or over the last
 1, 6 or 24 hours from the samples gpuq keeps: every gpuq process that runs a
-scheduling pass (the app, and any job waiting or running) records the GPU every
-5 s, and the last 25 hours are kept. The short ranges also show those stored
-samples for the time before the window opened, so they survive restarting the
-app. While neither the app nor any job is around, nothing is recorded, and the
-charts show a gap. **Show jobs** marks each job's run
-in a strip above the charts, with lines where it started and stopped; hovering a
-job names it, and the crosshair lists the jobs running at that moment.
+scheduling pass (the app, and any job waiting or running) records the GPU, cores
+and RAM every 5 s, and the last 25 hours are kept. The short ranges also show
+those stored samples for the time before the window opened, so they survive
+restarting the app. While neither the app nor any job is around, nothing is
+recorded, and the charts show a gap. **Show jobs** marks each job's run in a
+strip above the charts, with lines where it started and stopped; hovering a job
+names it, and the crosshair lists the jobs running at that moment.
+
+On Linux the Monitor also has **CPU in use** and **RAM in use** tiles, and a chart
+of each over the same ranges, queued jobs stacked under everything else. A line on
+the CPU chart marks the cores jobs may fill (`cpu_cap`).
 
 You can also queue a command from the app (profile it first, or run it with
-estimates or a stored profile, optionally starting it right away), stop jobs,
-edit the shared policy, and get a notification when a job finishes. Each waiting
-job's menu (⋮) moves it to the top, up, down or to the bottom of the queue, or
-starts it now. Starting a job ahead of the queue asks first when other jobs are
-running, since gpuq then doesn't check that it fits. The pause button in the
-header pauses or starts the whole queue. The window adapts down to phone width.
+estimates or a stored profile, optionally starting it right away; turn **Uses
+the GPU** off for a CPU job, which has cores and RAM to fill in but no VRAM),
+stop jobs, edit the shared policy, and get a notification when a job finishes.
+Each waiting job's menu (⋮) moves it to the top, up, down or to the bottom of
+the queue, or starts it now. Starting a job ahead of the queue asks first when
+other jobs are running, since gpuq then doesn't check that it fits. The pause
+button in the header pauses or starts the whole queue. The window adapts down to
+phone width.
 
 <sub>Screenshots show a staged demo session: simulated GPU telemetry, with placeholder scripts as the queued jobs.</sub>
 
@@ -123,28 +135,30 @@ flowchart LR
     G["any Python program<br/><i>first CUDA use is caught by the guard</i>"]
     S["gpuq status, the app"]
     N["NVML<br/><i>VRAM per process, utilization,<br/>temperature, power</i>"]
+    H["/proc (Linux)<br/><i>cores and RAM in use,<br/>per job and outside the queue</i>"]
     DB[("queue.db<br/>SQLite, WAL")]
-    N --> R & G & S
+    N & H --> R & G & S
     R & G & S -->|"one scheduling pass<br/>per transaction"| DB
 ```
 
 There is **no daemon**. Every participant (a waiting `gpuq run`, a guarded
 Python process, `gpuq status`, the app) runs the same scheduling pass inside an
-exclusive SQLite transaction: reap jobs whose owner died, read the GPU through
-NVML, plan, and mark the jobs that may start. They all see one queue, and there
-is no service to keep alive.
+exclusive SQLite transaction: reap jobs whose owner died, take in the GPU's
+state (from NVML) and the cores and RAM in use (from `/proc`), plan, and mark
+the jobs that may start. They all see one queue, and there is no service to keep
+alive.
 
 ### Three layers of enforcement
 
 | Layer | What it catches | How |
 |---|---|---|
 | **Guard** (`pyhook/sitecustomize.py` → `gpuq/guard.py`) | *Every* Python process with `pyhook` on `PYTHONPATH` (installed into `~/.bashrc` and `~/.config/environment.d`) | Wraps `torch.cuda._lazy_init`, the single choke point for first CUDA use from Python *and* C++ (`.cuda()`, `device="cuda"`). Frameworks that grab the GPU eagerly (`cupy`, `jax`, `tensorflow`, `pycuda.autoinit`, `numba.cuda`) are gated at import. An unsubmitted process is queued (as **exclusive** unless it sets `GPUQ_VRAM`/`GPUQ_UTIL`/`GPUQ_TIME`) and blocks until admitted. TensorBoard's writer modules are watched too, but never queue anything: the guard only notes the event files they open, for the [training curves](#training-curves). |
-| **Wrapper** (`gpuq run`) | Jobs submitted with estimates | Queues with declared VRAM / saturation / runtime, runs the command when admitted, records its real usage, and warns on overruns. The guard inside the child sees that an ancestor holds a slot and lets it through. |
-| **Policy** ([`docs/claude-gpu-policy.md`](docs/claude-gpu-policy.md)) | Claude Code sessions | Copied into `~/.claude/CLAUDE.md`: every session measures VRAM, GPU saturation and time to complete with `gpuq profile` before submitting with `gpuq run`. The guard prints a reminder when a Claude session skips this. |
+| **Wrapper** (`gpuq run`) | Jobs submitted with estimates | Queues with declared VRAM / saturation / cores / RAM / runtime, or with `--no-gpu` for cores and RAM alone, runs the command when admitted, records its real usage, and warns on overruns. The guard inside the child sees that an ancestor holds a GPU slot and lets it through. |
+| **Policy** ([`docs/claude-gpu-policy.md`](docs/claude-gpu-policy.md)) | Claude Code sessions | Copied into `~/.claude/CLAUDE.md`: every session measures VRAM, GPU saturation and time to complete with `gpuq profile` before submitting with `gpuq run`, and does the same with `--no-gpu` for heavy CPU jobs. The guard prints a reminder when a Claude session skips this. |
 
-Not covered: non-Python CUDA binaries (wrap them in `gpuq run`), and Python
-started with `-I`/`-E`/`-S` or with a scrubbed `PYTHONPATH`. `GPUQ_DISABLE=1`
-is an emergency escape hatch.
+Not covered: CPU work (queue it yourself, see [CPU jobs](#cpu-jobs)), non-Python
+CUDA binaries (wrap them in `gpuq run`), and Python started with `-I`/`-E`/`-S`
+or with a scrubbed `PYTHONPATH`. `GPUQ_DISABLE=1` is an emergency escape hatch.
 
 ### Admission policy (`gpuq/scheduler.py`)
 
@@ -168,29 +182,28 @@ waiting job *fits* if, together with everything running:
 * **RAM**: `Σ max(declared, measured) + new ≤ total − used outside the queue − mem_headroom`
   (4 GiB).
 
-The first five are for GPU jobs: a CPU-only job skips them, and an exclusive job has
-the GPU to itself but may run next to CPU-only jobs. Cores are for CPU-only jobs: a GPU
-job doesn't wait for them, since on a busy computer it still runs, if slower, while an
-idle GPU does nothing at all. Its cores (one when it doesn't say) count all the same, so
-CPU-only jobs leave them free. Cores and RAM are checked where gpuq can read the
-computer's load: Linux for now.
+The first five are for GPU jobs: a CPU-only job skips them, and an exclusive job has the
+GPU to itself but may run next to CPU-only jobs. Cores are for CPU-only jobs: a GPU job
+doesn't wait for them, since on a busy computer it still runs, if slower, while an idle
+GPU does nothing at all. Its cores (one when it doesn't say) count all the same, so
+CPU-only jobs leave them free. RAM is for both kinds. Cores and RAM are checked where
+gpuq can read the computer's load: Linux for now.
 
-**Order**: each waiting job has a position. A new job goes after the waiting
-jobs of equal or higher priority, so by default that's priority, then FIFO;
-`gpuq move` (or the app) changes positions afterwards. `gpuq start` and
-`gpuq run --now` skip the queue altogether: the job starts at once, next to
-whatever is running, and gpuq doesn't check that it fits. **Backfill** (EASY): if the head job does not
-fit, a later job may start now only if it fits now *and* its declared runtime
-ends before the head job's earliest possible start (a running job without a
-runtime counts as never ending). Good time estimates therefore cut queueing delay
-without starving big jobs. GPU jobs and CPU-only jobs each keep their order among
-themselves, so each kind has its own head job. Across kinds, a GPU job may start
-ahead of a CPU-only job that waits for cores or RAM, and a CPU-only job ahead of a
-GPU job that waits for the GPU, if it leaves that job the RAM it needs.
-**Progress guarantee**:
-when no queued job is running, the head job is always admitted, even if its
-estimate exceeds free VRAM, so the queue can't wedge. `gpuq status` replays the
-policy forward in time to give each waiting job an estimated start.
+**Order**: each waiting job has a position. A new job goes after the waiting jobs of
+equal or higher priority, so by default that's priority, then FIFO; `gpuq move` (or the
+app) changes positions afterwards. `gpuq start` and `gpuq run --now` skip the queue
+altogether: the job starts at once, next to whatever is running, and gpuq doesn't check
+that it fits. **Backfill** (EASY): if the head job does not fit, a later job may start
+now only if it fits now *and* its declared runtime ends before the head job's earliest
+possible start (a running job without a runtime counts as never ending). Good time
+estimates therefore cut queueing delay without starving big jobs. GPU jobs and CPU-only
+jobs each keep their order among themselves, so each kind has its own head job. Across
+kinds, a GPU job may start ahead of a CPU-only job that waits for cores or RAM, and a
+CPU-only job ahead of a GPU job that waits for the GPU, if it leaves that job the RAM it
+needs or ends before that job could start. **Progress guarantee**: when no queued job is
+running, the head job is always admitted, even if its estimate exceeds the free VRAM,
+cores or RAM, so the queue can't wedge. `gpuq status` replays the policy forward in time
+to give each waiting job an estimated start.
 
 ### Measuring a job (`gpuq profile`)
 
@@ -198,8 +211,9 @@ policy forward in time to give each waiting job an estimated start.
 gpuq profile --extrapolate 20/5000 -- python train.py --max-steps 20
 ```
 
-Runs the command **exclusively** (a clean measurement that throttles nobody)
-and samples NVML every 0.2 s:
+Runs the command **exclusively** (a clean measurement that throttles nobody: no
+other GPU job runs, and unless you give `--cpus` no CPU-only job starts next to
+it, though one already running carries on) and samples NVML every 0.2 s:
 
 * **Peak VRAM**: memory of the whole process tree, CUDA context included,
   cross-checked against `torch.cuda.max_memory_reserved()` collected by the
@@ -208,10 +222,12 @@ and samples NVML every 0.2 s:
   (startup excluded).
 * **Time**: wall clock, split into startup and GPU phase. `--extrapolate RUN/TOTAL`
   scales the GPU phase to the real run, e.g. 20 profiled steps of 5000.
+* **Cores and RAM** (Linux): mean / p90 cores and peak RAM of the process tree.
 * **Thermals**: max temperature, power and any clock-throttle reasons.
 
 It prints the flags to use (`--vram` = peak × 1.1 + 256 MiB, `--util` = p90
-rounded up to 5 %, `--time` = estimate × 1.2 + 10 s) and stores them as profile
+rounded up to 5 %, `--cpus` = p90 rounded up to half a core, `--mem` = peak ×
+1.15 + 256 MiB, `--time` = estimate × 1.2 + 10 s) and stores them as profile
 `#N` for `gpuq run --from-profile N`. `--max-time` (default 5m) stops runaway
 profiles.
 
@@ -230,9 +246,12 @@ gpuq run --no-gpu --cpus 8 --time 10m -- make -j8
 ```
 
 * **Cores** are logical CPUs kept busy: CPU-seconds per second over the job's whole
-  process tree, children included. `--cpus 1.5` is fine.
+  process tree, children included. `--cpus 1.5` is fine; without `--cpus` a job counts
+  as one core.
 * **RAM** is the process tree's private resident memory (anonymous and shared-memory
   pages, not the libraries every process maps).
+* **Estimates, not limits**: gpuq doesn't stop a job that uses more cores or RAM than it
+  declared. It counts what the job really uses, and warns when the job ends.
 * **Threads**: `--cpus N` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
   `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `RAYON_NUM_THREADS` to N (rounded up)
   unless the job sets them itself, and always `GPUQ_CPUS`, for pools a program sizes on its
@@ -241,11 +260,13 @@ gpuq run --no-gpu --cpus 8 --time 10m -- make -j8
   RAM, and charges what the queue's own jobs don't use to "outside". `gpuq status` lists
   the busiest programs outside the queue, grouped by program and folder, and marks those
   started from a Claude Code session.
-* **Profiles** of CPU jobs take every core the queue hands out (or `--cpus N`), sample the
-  tree once a second, and report how long its threads waited for a CPU while ready to run
-  (`/proc/PID/task/*/schedstat`). Over 15 % means a busy computer skewed the measurement.
-  `gpuq profile` of a GPU job reports its cores and RAM too, and recommends `--no-gpu`
-  when the program never touched the GPU.
+* **Profiles** of CPU jobs take every core the queue hands out (or `--cpus N`), so without
+  `--cpus` they start only when no other job is running. They average the cores over each
+  second, scale the whole run with `--extrapolate`, and report how long its threads waited
+  for a CPU while ready to run (`/proc/PID/task/*/schedstat`). Over 15 % means a busy
+  computer skewed the measurement. `gpuq profile` of a GPU job reports its cores and RAM
+  too, and recommends `--no-gpu` when the program never touched the GPU. `gpuq run
+  --from-profile` of such a profile queues a CPU-only job, without `--no-gpu`.
 * **CUDA inside a CPU job** is still queued for the GPU: the guard queues it as a job of
   its own, on the CPU job's cores.
 
@@ -253,10 +274,12 @@ gpuq run --no-gpu --cpus 8 --time 10m -- make -j8
 
 Every scheduling pass also records, at most every 2 s, each running job's VRAM
 and its own SM utilization (NVML per-process counters), plus whole-GPU
-utilization. `gpuq run` runs a pass every 2 s while its job is alive, so usage is
-recorded even when nothing else is polling. When a job ends, its peak VRAM and
-mean utilization are kept on the job (shown by `gpuq history` and the Job Log);
-samples are kept for 30 days.
+utilization, and on Linux the cores and RAM of the job's process tree. A
+CPU-only job's GPU use is only what its own processes did, never the whole
+GPU's. `gpuq run` runs a pass every 2 s while its job is alive, so usage is
+recorded even when nothing else is polling. When a job ends, its peak VRAM, mean
+utilization, CPU time and peak RAM are kept on the job (`gpuq history` and the
+Job Log show them, the CPU time as average cores); samples are kept for 30 days.
 
 ### Energy and electricity cost
 
@@ -264,9 +287,9 @@ Each scheduling pass also counts the GPU's energy since the previous one, from t
 GPU's own energy counter (NVML, Volta and newer; it keeps counting while gpuq is
 not running, so a gap is still counted) or, without one, from its power reading
 over gaps of up to 30 s. It is added to the day's total and split among the
-running jobs by their own SM utilization (equally when that is unknown), so each
-job keeps the energy the GPU used while it ran. These figures are the GPU board
-alone, not the rest of the computer.
+running GPU jobs by their own SM utilization (equally when that is unknown), so
+each keeps the energy the GPU used while it ran. CPU-only jobs get none of it.
+These figures are the GPU board alone, not the rest of the computer.
 
 Set your electricity price to see costs: `gpuq config energy_price=0.15
 currency=$` (any symbol or code: `€`, `£`, `kr`, ...), or **Electricity** on the
@@ -435,12 +458,13 @@ links from the job. `--tb DIR` (more than once for several folders) names where 
 command writes TensorBoard logs that the guard can't see, mostly TensorFlow's and
 Keras's; see [Training curves](#training-curves).
 
-`gpuq start` and `--now` are for when you know better than the estimates, e.g.
-a small job that should not wait behind a long exclusive one. gpuq warns when the
+`gpuq start` and `--now` are for when you know better than the estimates, e.g. a
+small job that should not wait behind a long exclusive one. gpuq warns when the
 job's declared VRAM is more than is free, when it asked for the whole GPU (then
-nothing else starts until it ends) and when it is a profiling run (jobs next to
-it skew its measurements), but starts it anyway. If the GPU runs out of memory,
-this job or a running one can crash.
+no other GPU job starts until it ends), when it is a profiling run (jobs next to
+it skew its measurements) and when it takes more cores or RAM than are free, but
+starts it anyway. If the GPU runs out of memory, this job or a running one can
+crash.
 
 `gpuq pause` stops the queue from starting jobs. Running jobs carry on, waiting
 jobs keep their places, new jobs join the line, and `gpuq start ID` still starts
@@ -508,7 +532,8 @@ can't start jobs in a paused queue or mark parked jobs `lost`.
   the child and its exit code is propagated; a job stopped by SIGTERM or SIGHUP
   is recorded as `interrupted`.
 * **Nested / child processes**: a process whose ancestor holds a slot (DataLoader
-  workers, `gpuq run` inside a job, launchers) reuses it instead of deadlocking.
+  workers, `gpuq run` inside a job, launchers) reuses it instead of deadlocking. A
+  CPU-only job has no GPU slot to reuse: CUDA work inside one queues for the GPU.
 * **Fail-open**: if the queue itself is broken (database unreadable, ...), the
   guard warns and lets the program run. The queue must never become the outage.
 
@@ -516,6 +541,8 @@ can't start jobs in a paused queue or mark parked jobs `lost`.
 
 * Linux, or Windows 10/11 (x64), with an NVIDIA GPU and driver. Telemetry comes from NVML
   (`libnvidia-ml.so` / `nvml.dll`, via ctypes), with `nvidia-smi` as a fallback.
+* Cores and RAM are measured on Linux only, from `/proc`. On Windows `--no-gpu` jobs run,
+  but nothing holds them back for cores or RAM, and their usage isn't recorded.
 * Python 3.9 or newer. The core uses only the standard library.
 * For the app: PyGObject with GTK ≥ 4.12 and libadwaita ≥ 1.5.
   Arch: `pacman -S python-gobject gtk4 libadwaita` ·
@@ -581,19 +608,20 @@ python3 -m unittest discover -s tests -v
 ```
 
 `test_scheduler.py` covers the pure policy: budgets, exclusivity, priority,
-backfill, thermal hold and ETA simulation. `test_integration.py` runs real
-processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`: serialization
-vs. sharing, the VRAM budget, the guard, slot reuse by children, cancellation,
-reordering, starting jobs ahead of the queue, reaping after SIGKILL, profiling,
-usage sampling, schema migration and the
-desktop entry. `test_curves.py` covers the training curves: the guard's writer hook,
-`metrics.log()`, `--tb` folders, the reader on event files written by the real torch
-`SummaryWriter` and in Keras's layout (`tests/data/tb`), the app's Training section,
-`gpuq metrics`, and whole runs from a job's program to `gpuq metrics --json`. CI
-runs the suite on Python 3.9 and 3.13, and builds the `.deb`, `.rpm` and Arch
-package and test-installs each in a clean Debian, Ubuntu, Fedora and Arch container
-(`packaging/smoke-test.sh`). The system was also validated on a
-real GPU with PyTorch 2.15 / CUDA 13.2.
+backfill, thermal hold, cores and RAM, and ETA simulation. `test_integration.py`
+runs real processes against a fake GPU (`GPUQ_FAKE_GPU`) and a fake `torch`:
+serialization vs. sharing, the VRAM budget, the guard, slot reuse by children,
+cancellation, reordering, starting jobs ahead of the queue, reaping after
+SIGKILL, profiling, usage sampling, CPU-only jobs (with a fake computer's load,
+`GPUQ_FAKE_HOST`), schema migration and the desktop entry. `test_curves.py`
+covers the training curves: the guard's writer hook, `metrics.log()`, `--tb`
+folders, the reader on event files written by the real torch `SummaryWriter` and
+in Keras's layout (`tests/data/tb`), the app's Training section, `gpuq metrics`,
+and whole runs from a job's program to `gpuq metrics --json`. CI runs the suite
+on Python 3.9 and 3.13, and builds the `.deb`, `.rpm` and Arch package and
+test-installs each in a clean Debian, Ubuntu, Fedora and Arch container
+(`packaging/smoke-test.sh`). The system was also validated on a real GPU with
+PyTorch 2.15 / CUDA 13.2.
 
 ## License
 
