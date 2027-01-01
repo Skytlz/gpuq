@@ -21,6 +21,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import __version__
 from .client import Queue
+from .scheduler import DEFAULT_CPUS
 from .nvml import get_probe
 
 DEFAULT_LISTEN = "127.0.0.1:9853"
@@ -75,9 +76,9 @@ def render(q: Queue, history: int = 20) -> str:
     page.add("gpuq_gpu_info", "gauge", "The GPU and where its readings come from.",
              [({"name": gpu["name"], "source": gpu["source"]}, 1)])
     page.one("gpuq_gpu_probe_ok", "1 if the last reading of the GPU succeeded.", int(read))
-    page.one("gpuq_gpu_memory_total_bytes", "Memory of the GPU.", _times(gpu["total_mb"], MB) if read else None)
-    page.one("gpuq_gpu_memory_used_bytes", "Memory in use, by anything.", _times(gpu["used_mb"], MB) if read else None)
-    page.one("gpuq_gpu_memory_external_bytes", "Memory in use outside the queue's jobs.",
+    page.one("gpuq_gpu_vram_total_bytes", "Memory of the GPU.", _times(gpu["total_mb"], MB) if read else None)
+    page.one("gpuq_gpu_vram_used_bytes", "Memory in use, by anything.", _times(gpu["used_mb"], MB) if read else None)
+    page.one("gpuq_gpu_vram_external_bytes", "Memory in use outside the queue's jobs.",
              _times(gpu["external_mb"], MB) if read else None)
     page.one("gpuq_gpu_utilization_ratio", "GPU-Util, 0 to 1.", _times(gpu["util"], 0.01))
     page.one("gpuq_gpu_temperature_celsius", "Temperature of the GPU.", gpu["temp_c"])
@@ -91,6 +92,17 @@ def render(q: Queue, history: int = 20) -> str:
              energy["gpu_j"])
     page.one("gpuq_jobs_energy_joules", "The part of gpuq_gpu_energy_joules jobs used.", energy["jobs_j"])
 
+    host = st["host"]
+    if host is not None:  # None: this computer's cores and RAM can't be read
+        page.one("gpuq_host_cpus", "Logical CPUs of the computer.", host["ncpu"])
+        page.one("gpuq_host_cpus_busy", "Cores busy, by anything.", host["busy_cpus"])
+        page.one("gpuq_host_cpus_external", "Cores busy outside the queue's jobs.", host["outside_cpus"])
+        page.one("gpuq_host_cpus_cap", "Cores the queue may fill, those busy outside it included.", host["cpu_cap"])
+        page.one("gpuq_host_ram_total_bytes", "RAM of the computer.", _times(host["mem_total_mb"], MB))
+        page.one("gpuq_host_ram_used_bytes", "RAM in use, by anything.", _times(host["mem_used_mb"], MB))
+        page.one("gpuq_host_ram_external_bytes", "RAM in use outside the queue's jobs.",
+                 _times(host["outside_mem_mb"], MB))
+
     queue, policy = st["queue"], st["policy"]
     page.one("gpuq_queue_paused", "1 while the queue is paused.", int(queue["paused"]))
     page.one("gpuq_queue_paused_since_seconds", "When the queue was paused, Unix time.", queue["since"])
@@ -98,46 +110,67 @@ def render(q: Queue, history: int = 20) -> str:
              [({"state": "running"}, len(st["running"])), ({"state": "waiting"}, len(st["waiting"]))])
     page.one("gpuq_jobs_parked", "Waiting jobs whose gpuq process ended.", queue["parked"])
     ended = dict(conn.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state").fetchall())
-    page.add("gpuq_jobs_finished_total", "counter", "Finished jobs in the history, by how they ended.",
+    # A gauge: a job taken for lost can still end as done or failed, which lowers the lost ones.
+    page.add("gpuq_jobs_finished", "gauge", "Finished jobs in the history, by how they ended.",
              [({"state": s}, ended.get(s, 0)) for s in FINISHED])
-    page.one("gpuq_policy_headroom_bytes", "Memory the queue keeps free.", _times(policy["headroom_mb"], MB))
+    page.one("gpuq_policy_vram_headroom_bytes", "GPU memory the queue keeps free.", _times(policy["headroom_mb"], MB))
     page.one("gpuq_policy_utilization_cap_ratio", "Most declared utilization of jobs side by side.",
              _times(policy["util_cap"], 0.01))
-    page.one("gpuq_policy_max_running", "Most jobs side by side.", policy["max_running"])
-    page.one("gpuq_policy_max_temperature_celsius", "No job joins a running one from this temperature.",
+    page.one("gpuq_policy_max_running", "Most GPU jobs side by side.", policy["max_running"])
+    page.one("gpuq_policy_max_temperature_celsius", "No GPU job joins a running one from this temperature.",
              policy["max_temp_c"])
+    page.one("gpuq_policy_cpu_cap", "The cpu_cap setting, in cores (0: all but two, see gpuq_host_cpus_cap).",
+             policy["cpu_cap"])
+    page.one("gpuq_policy_ram_headroom_bytes", "RAM the queue keeps free.", _times(policy["mem_headroom_mb"], MB))
 
     def tag(j) -> Labels:
         return {"id": j["id"], "name": j["name"] or ""}
 
+    def info(j) -> Labels:
+        return dict(tag(j), state=j["state"], source=j["source"] or "", gpu=int(bool(j["gpu"])))
+
+    def on_gpu(jobs) -> list:
+        """A CPU-only job has no GPU memory, utilization or energy, not even 0."""
+        return [j for j in jobs if j["gpu"]]
+
     running, waiting = st["running"], st["waiting"]
     active = running + waiting
-    page.add("gpuq_job_info", "gauge", "Jobs running and waiting.",
-             [(dict(tag(j), state=j["state"], source=j["source"] or ""), 1) for j in active])
+    page.add("gpuq_job_info", "gauge", "Jobs running and waiting; gpu is 0 for CPU-only ones.",
+             [(info(j), 1) for j in active])
     page.add("gpuq_job_priority", "gauge", "Priority, higher first.", [(tag(j), j["priority"]) for j in active])
     page.add("gpuq_job_exclusive", "gauge", "1 if the job wants the whole GPU.",
              [(tag(j), j["exclusive"]) for j in active])
-    page.add("gpuq_job_declared_memory_bytes", "gauge", "Memory the job asked for.",
-             [(tag(j), _times(j["vram_mb"], MB)) for j in active])
-    page.add("gpuq_job_declared_utilization_ratio", "gauge", "Utilization the job asked for.",
-             [(tag(j), _times(j["util"], 0.01)) for j in active])
+    page.add("gpuq_job_declared_vram_bytes", "gauge", "GPU memory the job asked for.",
+             [(tag(j), _times(j["vram_mb"], MB)) for j in on_gpu(active)])
+    page.add("gpuq_job_declared_utilization_ratio", "gauge", "GPU utilization the job asked for.",
+             [(tag(j), _times(j["util"], 0.01)) for j in on_gpu(active)])
+    page.add("gpuq_job_declared_cpus", "gauge", "Cores the job asked for, 1 if it did not say.",
+             [(tag(j), DEFAULT_CPUS if j["cpus"] is None else j["cpus"]) for j in active])
+    page.add("gpuq_job_declared_ram_bytes", "gauge", "RAM the job asked for.",
+             [(tag(j), _times(j["mem_mb"], MB)) for j in active])
     page.add("gpuq_job_declared_duration_seconds", "gauge", "Runtime the job expects.",
              [(tag(j), j["time_s"]) for j in active])
     page.add("gpuq_job_submitted_timestamp_seconds", "gauge", "When the job was queued, Unix time.",
              [(tag(j), j["submit_ts"]) for j in active])
     page.add("gpuq_job_started_timestamp_seconds", "gauge", "When the running job started, Unix time.",
              [(tag(j), j["start_ts"]) for j in running])
-    page.add("gpuq_job_memory_bytes", "gauge", "Memory the running job holds.",
-             [(tag(j), _times(j["cur_vram_mb"], MB)) for j in running])
-    page.add("gpuq_job_memory_peak_bytes", "gauge", "Most memory the running job held.",
-             [(tag(j), _times(j["peak_vram_mb"], MB)) for j in running])
+    page.add("gpuq_job_vram_bytes", "gauge", "GPU memory the running job holds.",
+             [(tag(j), _times(j["cur_vram_mb"], MB)) for j in on_gpu(running)])
+    page.add("gpuq_job_vram_peak_bytes", "gauge", "Most GPU memory the running job held.",
+             [(tag(j), _times(j["peak_vram_mb"], MB)) for j in on_gpu(running)])
     # jobs.mean_util is written when a job ends; until then the mean is that of its samples.
     mean_util = {j["id"]: conn.execute("SELECT AVG(COALESCE(sm_util, gpu_util)) FROM job_samples WHERE job_id=?",
                                        (j["id"],)).fetchone()[0] for j in running}
     page.add("gpuq_job_utilization_ratio", "gauge", "Mean GPU-Util while the job runs.",
-             [(tag(j), _times(mean_util[j["id"]], 0.01)) for j in running])
-    page.add("gpuq_job_energy_joules", "gauge", "Energy of the running job so far.",
-             [(tag(j), j["energy_j"]) for j in running])
+             [(tag(j), _times(mean_util[j["id"]], 0.01)) for j in on_gpu(running)])
+    page.add("gpuq_job_energy_joules", "gauge", "GPU energy of the running job so far.",
+             [(tag(j), j["energy_j"]) for j in on_gpu(running)])
+    page.add("gpuq_job_cpus", "gauge", "Cores the running job keeps busy.",
+             [(tag(j), j["cur_cpus"]) for j in running])
+    page.add("gpuq_job_ram_bytes", "gauge", "RAM the running job holds.",
+             [(tag(j), _times(j["cur_mem_mb"], MB)) for j in running])
+    page.add("gpuq_job_ram_peak_bytes", "gauge", "Most RAM the running job held.",
+             [(tag(j), _times(j["peak_mem_mb"], MB)) for j in running])
     page.add("gpuq_job_position", "gauge", "Place of the waiting job, 1 is next.",
              [(tag(j), j["position"]) for j in waiting])
     page.add("gpuq_job_parked", "gauge", "1 if the waiting job's gpuq process ended.",
@@ -147,8 +180,8 @@ def render(q: Queue, history: int = 20) -> str:
 
     last = conn.execute("SELECT * FROM jobs WHERE state NOT IN ('waiting','running') "
                         "ORDER BY end_ts DESC, id DESC LIMIT ?", (history,)).fetchall()
-    page.add("gpuq_finished_job_info", "gauge", "The last finished jobs.",
-             [(dict(tag(j), state=j["state"], source=j["source"] or ""), 1) for j in last])
+    page.add("gpuq_finished_job_info", "gauge", "The last finished jobs; gpu is 0 for CPU-only ones.",
+             [(info(j), 1) for j in last])
     page.add("gpuq_finished_job_submitted_timestamp_seconds", "gauge", "When the job was queued, Unix time.",
              [(tag(j), j["submit_ts"]) for j in last])
     page.add("gpuq_finished_job_started_timestamp_seconds", "gauge", "When the job started, Unix time.",
@@ -157,14 +190,16 @@ def render(q: Queue, history: int = 20) -> str:
              [(tag(j), j["end_ts"]) for j in last])
     page.add("gpuq_finished_job_exit_code", "gauge", "Exit code of the job.",
              [(tag(j), j["exit_code"]) for j in last])
-    page.add("gpuq_finished_job_memory_peak_bytes", "gauge", "Most memory the job held.",
-             [(tag(j), _times(j["peak_vram_mb"], MB)) for j in last])
+    page.add("gpuq_finished_job_vram_peak_bytes", "gauge", "Most GPU memory the job held.",
+             [(tag(j), _times(j["peak_vram_mb"], MB)) for j in on_gpu(last)])
+    page.add("gpuq_finished_job_ram_peak_bytes", "gauge", "Most RAM the job held.",
+             [(tag(j), _times(j["peak_mem_mb"], MB)) for j in last])
     page.add("gpuq_finished_job_utilization_ratio", "gauge", "Mean GPU-Util while the job ran.",
-             [(tag(j), _times(j["mean_util"], 0.01)) for j in last])
-    page.add("gpuq_finished_job_energy_joules", "gauge", "Energy of the job.",
-             [(tag(j), j["energy_j"]) for j in last])
+             [(tag(j), _times(j["mean_util"], 0.01)) for j in on_gpu(last)])
+    page.add("gpuq_finished_job_energy_joules", "gauge", "GPU energy of the job.",
+             [(tag(j), j["energy_j"]) for j in on_gpu(last)])
 
-    page.add("gpuq_process_memory_bytes", "gauge", "Memory of each process on the GPU; job is empty outside the queue.",
+    page.add("gpuq_process_vram_bytes", "gauge", "GPU memory of each process; job is empty outside the queue.",
              [({"pid": p["pid"], "name": p["name"], "kind": p["kind"], "job": p["job_id"] or ""},
                _times(p["vram_mb"], MB)) for p in st["processes"]])
     page.one("gpuq_scrape_timestamp_seconds", "When these numbers were read, Unix time.", st["now"])
@@ -250,7 +285,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _error(self, what: str) -> None:
         print("%s scrape failed: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), what), file=sys.stderr, flush=True)
-        self._send(500, "text/plain; charset=utf-8", what + "\n")
+        # The client may be another computer: what went wrong can hold paths, so it stays here.
+        self._send(500, "text/plain; charset=utf-8", "scrape failed, see the output of gpuq exporter\n")
 
     def _send(self, code: int, kind: str, text: str) -> None:
         body = encode(text)

@@ -487,13 +487,18 @@ one by hand. `gpuq resume` (Start in the app) lets the queue go again.
 ### Prometheus metrics
 
 `gpuq exporter` serves everything `gpuq status` knows on
-`http://127.0.0.1:9853/metrics`: the GPU (memory, utilization, temperature, power,
-energy), the queue (paused, running, waiting, finished), each running and waiting job
-(declared and measured memory and utilization, place in line, estimated start), the
-last finished jobs (`--history N`) and the processes on the GPU. Units are
-Prometheus's: bytes, seconds, joules, ratios from 0 to 1. A value that is not measured is left
-out. The energy totals are gauges, because `gpuq energy --repair` can lower them.
-`gpuq exporter --once` prints the same page and exits.
+`http://127.0.0.1:9853/metrics`: the GPU (VRAM, utilization, temperature, power,
+energy), the computer's cores and RAM, the queue (paused, running, waiting, finished),
+each running and waiting job (declared and measured VRAM, utilization, cores and RAM,
+place in line, estimated start), the last finished jobs (`--history N`) and the
+processes on the GPU. Units are Prometheus's: bytes, seconds, joules, ratios from 0
+to 1. A value that is not measured is left out, and so are VRAM, utilization and
+energy of CPU-only jobs (`gpu="0"` in `gpuq_job_info`). The energy totals and the
+finished jobs are gauges, because both can go down. `gpuq exporter --once` prints the
+same page and exits.
+
+Each job ID makes new time series. With many short jobs, `--history 0` leaves out the
+finished ones and keeps their number down.
 
 ```yaml
 scrape_configs:
