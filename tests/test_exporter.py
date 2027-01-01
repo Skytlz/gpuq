@@ -17,7 +17,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from gpuq import exporter  # noqa: E402
+from gpuq import exporter, nvml  # noqa: E402
 from gpuq.client import Queue  # noqa: E402
 
 GPUQ = [sys.executable, os.path.join(ROOT, "bin", "gpuq")]
@@ -112,6 +112,7 @@ class Exporter(unittest.TestCase):
         self.assertEqual(m["gpuq_job_priority" + w], 5)
         self.assertEqual(m["gpuq_job_declared_duration_seconds" + w], 90)
         self.assertEqual(m["gpuq_queue_paused"], 1)
+        self.assertAlmostEqual(m["gpuq_queue_paused_since_timestamp_seconds"], now, delta=10)
         self.assertEqual(m['gpuq_jobs_finished{state="done"}'], 1)
         self.assertEqual(m['gpuq_finished_job_exit_code{id="%d",name="bad"}' % bad], 3)
         self.assertNotIn('name="old"', text)  # beyond --history
@@ -153,6 +154,39 @@ class Exporter(unittest.TestCase):
         m = parse(exporter.render(q))  # the same probe, readable again
         self.assertEqual(m["gpuq_gpu_probe_ok"], 1)
         self.assertEqual(m["gpuq_gpu_vram_used_bytes"], 1536 * MB)
+
+    def test_a_running_job_has_no_memory_value_while_the_gpu_cannot_be_read(self):
+        q = self.queue()
+        run = self.add(q, name="train", state="running", start_ts=time.time(), pid=os.getpid(),
+                       vram_mb=3000, cur_vram_mb=3000, peak_vram_mb=3000)
+        tags = '{id="%d",name="train"}' % run
+        with mock.patch.dict(os.environ, GPUQ_FAKE_GPU="not json"):
+            m = parse(exporter.render(q))
+        self.assertNotIn("gpuq_job_vram_bytes" + tags, m)
+        self.assertEqual(m["gpuq_job_vram_peak_bytes" + tags], 3000 * MB)
+        self.assertIn("gpuq_job_vram_bytes" + tags, parse(exporter.render(q)))  # readable again
+
+    def test_an_exporter_started_before_the_driver_recovers(self):
+        good = mock.Mock()
+        good.snapshot.side_effect = lambda: nvml.GpuSnapshot(source="nvml", total_mb=12288, used_mb=500)
+        clock = mock.Mock(wraps=time, monotonic=mock.Mock(return_value=1000.0))
+        os.environ.pop("GPUQ_FAKE_GPU")  # (setUp's patch puts it back)
+        for smi, before in ((None, "none"), ("nvidia-smi", "smi")):
+            probe = nvml.Probe(0)
+            with mock.patch.object(nvml, "time", clock), mock.patch.object(nvml.shutil, "which", return_value=smi), \
+                    mock.patch.object(nvml, "_smi_snapshot", return_value=nvml.GpuSnapshot(source="smi")), \
+                    mock.patch.object(nvml, "_Nvml", side_effect=nvml.NvmlError("no driver")) as init:
+                self.assertEqual(probe.snapshot().source, before)
+                self.assertIn("no driver", probe.error)
+                init.side_effect, init.return_value = None, good
+                self.assertEqual(probe.snapshot().source, before)  # not at every reading
+                self.assertEqual(init.call_count, 1)
+                clock.monotonic.return_value += nvml.NVML_RETRY_S
+                self.assertEqual(probe.snapshot().source, "nvml")
+                self.assertIsNone(probe.error)
+                clock.monotonic.return_value += nvml.NVML_RETRY_S
+                probe.snapshot()
+                self.assertEqual(init.call_count, 2)  # and not again once it works
 
     def test_cpu_only_jobs_have_cores_and_ram_and_nothing_of_the_gpu(self):
         q = self.queue()
