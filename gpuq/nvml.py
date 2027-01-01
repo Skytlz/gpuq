@@ -330,17 +330,24 @@ def _fake_snapshot(spec: str, index: int) -> GpuSnapshot:
     return snap
 
 
+NVML_RETRY_S = 30.0  # how often to try NVML again while it is unavailable
+
+
 class Probe:
-    """Process-wide GPU probe. Never raises from ``snapshot``."""
+    """Process-wide GPU probe. Never raises from ``snapshot``.
+
+    While NVML is unavailable (a program started before the driver was ready), it is tried
+    again every NVML_RETRY_S, so long-running clients recover without a restart."""
 
     def __init__(self, index: int = 0):
         self.index = index
         self._nvml: Optional[_Nvml] = None
         self._mode: Optional[str] = None
+        self._retry_at = 0.0  # time.monotonic() from which NVML may be tried again
         self.error: Optional[str] = None
 
     def _init(self) -> None:
-        if self._mode is not None:
+        if self._mode in ("nvml", "fake") or (self._mode is not None and time.monotonic() < self._retry_at):
             return
         if os.environ.get("GPUQ_FAKE_GPU") is not None:
             self._mode = "fake"
@@ -348,9 +355,11 @@ class Probe:
         try:
             self._nvml = _Nvml(self.index)
             self._mode = "nvml"
+            self.error = None
             return
         except (OSError, AttributeError, NvmlError) as e:
             self.error = "NVML unavailable: %s" % e
+        self._retry_at = time.monotonic() + NVML_RETRY_S
         self._mode = "smi" if shutil.which("nvidia-smi") else "none"
 
     def snapshot(self) -> GpuSnapshot:

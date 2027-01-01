@@ -105,7 +105,7 @@ def render(q: Queue, history: int = 20) -> str:
 
     queue, policy = st["queue"], st["policy"]
     page.one("gpuq_queue_paused", "1 while the queue is paused.", int(queue["paused"]))
-    page.one("gpuq_queue_paused_since_seconds", "When the queue was paused, Unix time.", queue["since"])
+    page.one("gpuq_queue_paused_since_timestamp_seconds", "When the queue was paused, Unix time.", queue["since"])
     page.add("gpuq_jobs", "gauge", "Jobs in the queue now (parked ones are among the waiting).",
              [({"state": "running"}, len(st["running"])), ({"state": "waiting"}, len(st["waiting"]))])
     page.one("gpuq_jobs_parked", "Waiting jobs whose gpuq process ended.", queue["parked"])
@@ -155,7 +155,7 @@ def render(q: Queue, history: int = 20) -> str:
     page.add("gpuq_job_started_timestamp_seconds", "gauge", "When the running job started, Unix time.",
              [(tag(j), j["start_ts"]) for j in running])
     page.add("gpuq_job_vram_bytes", "gauge", "GPU memory the running job holds.",
-             [(tag(j), _times(j["cur_vram_mb"], MB)) for j in on_gpu(running)])
+             [(tag(j), _times(j["cur_vram_mb"], MB)) for j in on_gpu(running) if read])
     page.add("gpuq_job_vram_peak_bytes", "gauge", "Most GPU memory the running job held.",
              [(tag(j), _times(j["peak_vram_mb"], MB)) for j in on_gpu(running)])
     # jobs.mean_util is written when a job ends; until then the mean is that of its samples.
