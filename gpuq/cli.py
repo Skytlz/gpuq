@@ -210,6 +210,26 @@ def cmd_status(a, _cmd) -> int:
         time.sleep(a.watch)
 
 
+def cmd_exporter(a, _cmd) -> int:
+    from . import exporter
+
+    if a.once:
+        # Bytes: the format is UTF-8 with \n, whatever the console's encoding and line ends are.
+        sys.stdout.buffer.write(exporter.encode(exporter.render(Queue(), a.history)))
+        return 0
+    try:
+        listen = exporter.parse_listen(a.listen)
+        server = exporter.Server(listen, a.history)
+    except (OSError, OverflowError, ValueError) as e:
+        print("gpuq exporter: cannot listen on %s: %s" % (a.listen, e), file=sys.stderr)
+        return 2
+    host, port = server.server_address[:2]
+    print("gpuq exporter: http://%s:%d/metrics" % ("[%s]" % host if ":" in host else host, port), flush=True)
+    with server:
+        server.serve_forever()
+    return 0
+
+
 def cmd_history(a, _cmd) -> int:
     q = Queue()
     rows = q.db.conn.execute(
@@ -1087,6 +1107,13 @@ def _max_points(text: str) -> int:
     return n
 
 
+def _history(text: str) -> int:
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gpuq",
@@ -1196,6 +1223,20 @@ def build_parser() -> argparse.ArgumentParser:
                          "from gpuq's samples. gpuq does this on its own too, as it counts")
     en.add_argument("--dry-run", action="store_true", help="with --repair: say what would change, change nothing")
     en.set_defaults(fn=cmd_energy)
+
+    ex = sub.add_parser("exporter", help="serve the queue and the GPU as Prometheus metrics",
+                        description="Serve /metrics in the Prometheus text format: the GPU, the queue, every running "
+                                    "and waiting job and the last finished ones. Each scrape is a scheduling pass, "
+                                    "like `gpuq status`. There is no login: keep it on localhost or a trusted "
+                                    "network. Run it as the user whose jobs are queued (Windows: with the same "
+                                    "rights), or gpuq takes jobs it may not look at for ended.")
+    ex.add_argument("--listen", metavar="HOST:PORT", default="127.0.0.1:9853",
+                    help="address to serve on (default 127.0.0.1:9853)")
+    ex.add_argument("--history", type=_history, default=20, metavar="N",
+                    help="list the last N finished jobs (default 20; 0 = none)")
+    ex.add_argument("--once", action="store_true",
+                    help="print the metrics and exit, e.g. for node_exporter's textfile collector")
+    ex.set_defaults(fn=cmd_exporter)
 
     pf = sub.add_parser("profiles", help="stored profiles and their recommendations")
     pf.add_argument("-n", type=int, default=20)
